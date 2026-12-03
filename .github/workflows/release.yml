@@ -26,8 +26,10 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
+            label: linux-amd64
             os: ubuntu-24.04
           - target: aarch64-unknown-linux-gnu
+            label: linux-arm64
             os: ubuntu-24.04-arm
     steps:
       - name: 检出代码
@@ -48,10 +50,11 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
+          LABEL: ${{ matrix.label }}
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          package="tg-filestreambot-${TAG}-${TARGET}"
+          package="tg-filestreambot-${TAG}-${LABEL}"
           mkdir -p "staging/${package}" dist
           cp "target/${TARGET}/release/tg-filestreambot" "staging/${package}/"
           cp README.md LICENSE env.example "staging/${package}/"
@@ -62,7 +65,7 @@ jobs:
       - name: 保存二进制资产
         uses: actions/upload-artifact@v4
         with:
-          name: binary-${{ matrix.target }}
+          name: binary-${{ matrix.label }}
           path: dist/*
           if-no-files-found: error
           retention-days: 1
@@ -74,6 +77,39 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: 检出代码（用于生成提交列表）
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: 生成发布说明
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          previous=$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)
+          {
+            echo "## TG-FileStreamBot（Rust）${TAG}"
+            echo
+            if [ -n "${previous}" ]; then
+              echo "相较 ${previous} 的变更："
+              echo
+              git log --no-merges --pretty=format:'- %s（%h）' "${previous}..${TAG}"
+              echo
+            else
+              echo '首个发布版本。'
+              echo
+            fi
+            echo '## 下载'
+            echo
+            echo '| 平台 | 文件 |'
+            echo '| --- | --- |'
+            echo "| Linux x86_64 | \`tg-filestreambot-${TAG}-linux-amd64.tar.gz\` |"
+            echo "| Linux arm64 | \`tg-filestreambot-${TAG}-linux-arm64.tar.gz\` |"
+            echo
+            echo '使用 `sha256sum -c *.sha256` 校验；部署方式见 `docs/README.md`，压缩包内也附带完整文档。'
+          } > release-body.md
+          cat release-body.md
       - name: 下载各平台二进制资产
         uses: actions/download-artifact@v4
         with:
@@ -84,7 +120,9 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
-          generate_release_notes: true
+          name: TG-FileStreamBot ${{ github.ref_name }}
+          body_path: release-body.md
+          generate_release_notes: false
           files: dist/*
           fail_on_unmatched_files: true
 

@@ -53,9 +53,9 @@ echo "$GITHUB_TOKEN" | docker login ghcr.io -u <用户名> --password-stdin
 | 标签 | 含义 |
 |---|---|
 | `latest` | 最近一次标签发布 |
-| `v0.0.1` 等版本号 | 固定版本，生产环境建议锁定 |
+| `v0.0.2` 等版本号 | 固定版本，生产环境建议锁定 |
 
-锁定版本时，把 `docker-compose.yml` 中 `image:` 的值改为 `ghcr.io/milangree/tg-filestreambot-rust:v0.0.1` 即可。
+锁定版本时，把 `docker-compose.yml` 中 `image:` 的值改为 `ghcr.io/milangree/tg-filestreambot-rust:v0.0.2` 即可。
 
 ### 常用命令
 
@@ -106,7 +106,7 @@ docker run -d --name tg-filestreambot \
   -e ADMIN_SETTINGS_FILE=/app/data/admin-settings.json \
   -p 8080:8080 \
   -v tg-filestreambot-data:/app/data \
-  ghcr.io/milangree/tg-filestreambot-rust:v0.0.1
+  ghcr.io/milangree/tg-filestreambot-rust:v0.0.2
 ```
 
 ### 绑定目录
@@ -122,7 +122,7 @@ docker run -d --name tg-filestreambot \
   -e ADMIN_SETTINGS_FILE=/app/data/admin-settings.json \
   -p 8080:8080 \
   -v "$PWD/data:/app/data" \
-  ghcr.io/milangree/tg-filestreambot-rust:v0.0.1
+  ghcr.io/milangree/tg-filestreambot-rust:v0.0.2
 ```
 
 ### 运维命令

@@ -1,4 +1,4 @@
-use crate::AppState;
+use crate::{AppState, store::FileEntry};
 use async_stream::stream;
 use axum::{
     Router,
@@ -9,7 +9,7 @@ use axum::{
 };
 use bytes::Bytes;
 use grammers_client::{media::Media, message::Message};
-use grammers_session::types::PeerRef;
+use grammers_session::types::{PeerId, PeerRef};
 use std::{
     io,
     sync::{
@@ -19,7 +19,7 @@ use std::{
     time::Duration,
 };
 use tokio::time::timeout;
-use tracing::warn;
+use tracing::{error, info, warn};
 
 struct StreamPermit(Arc<AtomicUsize>);
 
@@ -73,14 +73,17 @@ async fn serve(
     method: Method,
     attachment: bool,
 ) -> Response<Body> {
-    let Some(entry) = state.index.get(&token).await else {
+    let Some(mut entry) = state.index.get(&token).await else {
+        warn!(%token, "索引中不存在该 token");
         return empty(StatusCode::NOT_FOUND);
     };
     let mut settings = state.admin.snapshot().await;
     if settings.paused {
+        warn!(token = %token, "服务处于暂停状态，拒绝流式请求");
         return empty(StatusCode::SERVICE_UNAVAILABLE);
     }
     if (attachment && !settings.download_enabled) || (!attachment && !settings.stream_enabled) {
+        warn!(token = %token, attachment, "对应的播放/下载功能已被管理员关闭");
         return empty(StatusCode::NOT_FOUND);
     }
     let size = entry.file_size;
@@ -133,6 +136,18 @@ async fn serve(
         return response;
     }
 
+    if entry.source_message_id <= 0 {
+        if let Some(message_id) = repair_source_message(&state.client, &entry).await {
+            entry.source_chat_id = entry.owner_id;
+            entry.source_message_id = message_id;
+            if let Err(error) = state.index.insert(entry.clone()).await {
+                warn!(%error, token = %entry.token, "回写源消息索引失败");
+            } else {
+                info!(token = %entry.token, source_message_id = message_id, "已从发送者私聊定位原文件消息");
+            }
+        }
+    }
+
     let permit = {
         let _gate = state.stream_gate.lock().await;
         let latest = state.admin.snapshot().await;
@@ -149,8 +164,21 @@ async fn serve(
         settings = latest;
         StreamPermit(state.stream_active.clone())
     };
+    info!(token = %entry.token, start, end, partial, "开始流式传输");
+    let notify_state = state.clone();
     let client = state.client.clone();
     let log_peer = state.log_peer.clone();
+    let source_peer = PeerId::user(entry.source_chat_id).map(|peer| peer.to_ambient_ref());
+    let (read_peer, read_message_id) = match (source_peer, entry.source_message_id) {
+        (Some(peer), message_id) if message_id > 0 => (peer, message_id),
+        _ => {
+            warn!(
+                token = %entry.token,
+                "索引中没有发送者源消息，回退到归档频道；若出现 CHANNEL_INVALID，请重新发送该文件"
+            );
+            (log_peer.clone(), entry.channel_message_id)
+        }
+    };
     let max_retries = settings.stream_max_retries;
     let stream_timeout = Duration::from_secs(settings.stream_timeout_sec.max(1));
     let entry = Arc::new(entry);
@@ -161,13 +189,16 @@ async fn serve(
         while offset <= end {
             let result = timeout(
                 stream_timeout,
-                load_message_media(&client, log_peer.clone(), entry.channel_message_id),
+                load_message_media(&client, read_peer.clone(), read_message_id),
             ).await;
             let media = match result {
                 Ok(Ok(media)) => media,
                 Ok(Err(error)) => {
                     if retries >= max_retries {
-                        yield Err::<Bytes, io::Error>(io::Error::other(error.to_string()));
+                        let reason = format!("获取归档媒体失败：{error}");
+                        error!(token = %entry.token, message_id = read_message_id, %reason, "流式读取终止");
+                        notify_owner(&notify_state, &entry, &reason).await;
+                        yield Err::<Bytes, io::Error>(io::Error::other(reason));
                         break;
                     }
                     retries += 1;
@@ -177,7 +208,10 @@ async fn serve(
                 }
                 Err(_) => {
                     if retries >= max_retries {
-                        yield Err::<Bytes, io::Error>(io::Error::new(io::ErrorKind::TimedOut, "Telegram 媒体信息请求超时"));
+                        let reason = "Telegram 媒体信息请求超时".to_owned();
+                        error!(token = %entry.token, message_id = read_message_id, %reason, "流式读取终止");
+                        notify_owner(&notify_state, &entry, &reason).await;
+                        yield Err::<Bytes, io::Error>(io::Error::new(io::ErrorKind::TimedOut, reason));
                         break;
                     }
                     retries += 1;
@@ -188,7 +222,10 @@ async fn serve(
             let downloadable = match media {
                 Media::Document(_) | Media::Photo(_) | Media::Sticker(_) => media,
                 _ => {
-                    yield Err::<Bytes, io::Error>(io::Error::other("归档消息中没有可下载的媒体"));
+                    let reason = "归档消息中没有可下载的媒体".to_owned();
+                    error!(token = %entry.token, message_id = read_message_id, %reason, "流式读取终止");
+                    notify_owner(&notify_state, &entry, &reason).await;
+                    yield Err::<Bytes, io::Error>(io::Error::other(reason));
                     break;
                 }
             };
@@ -235,7 +272,10 @@ async fn serve(
             if offset > end { break; }
             if let Some(error) = download_error {
                 if retries >= max_retries {
-                    yield Err::<Bytes, io::Error>(io::Error::other(error));
+                    let reason = format!("Telegram 媒体下载失败：{error}");
+                    error!(token = %entry.token, message_id = read_message_id, offset, %reason, "流式读取终止");
+                    notify_owner(&notify_state, &entry, &reason).await;
+                    yield Err::<Bytes, io::Error>(io::Error::other(reason));
                     break;
                 }
                 retries += 1;
@@ -243,7 +283,10 @@ async fn serve(
                 tokio::time::sleep(backoff(retries)).await;
                 continue;
             }
-            yield Err::<Bytes, io::Error>(io::Error::new(io::ErrorKind::UnexpectedEof, "Telegram 返回的数据少于索引记录的文件大小"));
+            let reason = "Telegram 返回的数据少于索引记录的文件大小";
+            error!(token = %entry.token, message_id = read_message_id, offset, %reason, "流式读取终止");
+            notify_owner(&notify_state, &entry, &reason).await;
+            yield Err::<Bytes, io::Error>(io::Error::new(io::ErrorKind::UnexpectedEof, reason));
             break;
         }
     };
@@ -253,6 +296,43 @@ async fn serve(
 
 fn backoff(attempt: usize) -> Duration {
     Duration::from_millis(100u64.saturating_mul(1 << attempt.min(7)))
+}
+
+/// 旧版索引没有记录发送者私聊的消息 id，只有频道副本消息 id。
+/// 机器人 MTProto 会话无法解析频道 access_hash（channels.getMessages 会返回
+/// CHANNEL_INVALID），而私聊里机器人拥有 ambient 权限，因此在发送者最近 100 条
+/// 消息中按文件名与大小找到原始文件消息，并写回索引。
+async fn repair_source_message(client: &grammers_client::Client, entry: &FileEntry) -> Option<i32> {
+    let owner = PeerId::user(entry.owner_id)?;
+    let mut messages = client.iter_messages(owner.to_ambient_ref()).limit(100);
+    loop {
+        match messages.next().await {
+            Ok(Some(message)) => {
+                let matched = message
+                    .media()
+                    .is_some_and(|media| media_matches(entry, &media));
+                if matched {
+                    return Some(message.id());
+                }
+            }
+            Ok(None) => return None,
+            Err(error) => {
+                warn!(token = %entry.token, %error, "扫描发送者私聊历史失败，无法自动修复源消息");
+                return None;
+            }
+        }
+    }
+}
+
+fn media_matches(entry: &FileEntry, media: &Media) -> bool {
+    match media {
+        Media::Document(document) => {
+            document.name() == Some(entry.file_name.as_str())
+                && document.size() == Some(entry.file_size as usize)
+        }
+        Media::Photo(photo) => photo.size() == Some(entry.file_size as usize),
+        _ => false,
+    }
 }
 
 async fn load_message_media(
@@ -316,4 +396,35 @@ fn empty(status: StatusCode) -> Response<Body> {
     let mut response = Response::new(Body::empty());
     *response.status_mut() = status;
     response
+}
+
+async fn notify_owner(state: &AppState, entry: &FileEntry, reason: &str) {
+    if entry.owner_id == 0 {
+        return;
+    }
+    let text = format!(
+        "⚠️ 文件读取失败\n📁 {}\n原因：{}\n\n在线播放：{}/stream/{}\n下载：{}/download/{}",
+        entry.file_name,
+        reason,
+        state.config.public_url,
+        entry.token,
+        state.config.public_url,
+        entry.token
+    );
+    let url = format!(
+        "https://api.telegram.org/bot{}/sendMessage",
+        state.config.bot_token
+    );
+    let payload = serde_json::json!({
+        "chat_id": entry.owner_id,
+        "text": text,
+        "disable_web_page_preview": true,
+    });
+    match reqwest::Client::new().post(url).json(&payload).send().await {
+        Ok(response) if !response.status().is_success() => {
+            warn!(status = %response.status(), "发送失败通知到 Telegram 返回非成功状态");
+        }
+        Ok(_) => {}
+        Err(error) => warn!(%error, "发送失败通知到 Telegram 失败"),
+    }
 }

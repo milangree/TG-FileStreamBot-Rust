@@ -5,8 +5,9 @@
 ## 功能
 
 - 通过 Bot API 长轮询接收文件，可配置 Telegram 用户白名单。
-- 使用 Grammers 的 MTProto 会话分块读取归档媒体。
+- 使用 Grammers 的 MTProto 会话分块读取媒体：优先读取发送者私聊中的原始消息，归档频道作为备份，避开机器人无法解析频道 `access_hash` 导致的 `CHANNEL_INVALID`。
 - 支持文档、照片、视频、音频、动画、贴纸、语音和圆形视频。
+- 回复使用 Telegram 原生内联按钮提供「▶️ 在线播放」「⬇️ 下载」，同时以等宽代码块给出可复制链接，文件大小按 B/KB/MB/GB 显示。
 - 提供 `/stream/{token}` 和 `/download/{token}` 的 `GET`、`HEAD` 接口。
 - 支持单段 HTTP 字节范围请求，按 HTTP 标准返回 `206 Partial Content`（部分内容）或 `416 Range Not Satisfiable`（范围不可满足），并设置 `Content-Range` 和 `Accept-Ranges`。
 - 使用 JSON 文件持久保存链接索引，使用 SQLite 文件持久保存 Telegram 会话，默认位于 `data/`。
@@ -113,16 +114,17 @@ sudo ./install.sh
 
 ## GitHub 自动构建与发布
 
-工作流位于 `.github/workflows/`：`main` 或 `master` 上涉及 Cargo 配置、`src/`、Docker 部署、环境模板、安装脚本或工作流本身的推送，以及 Pull Request，会自动检查 Rust 格式、运行测试并编译发布版本。仅修改 README 与 `docs/` 不会触发 CI。推送形如 `v0.0.1` 的版本标签后，会自动创建 GitHub Release，并构建以下 Linux GNU 二进制包：
+工作流位于 `.github/workflows/`：`main` 或 `master` 上涉及 Cargo 配置、`src/`、Docker 部署、环境模板、安装脚本或工作流本身的推送，以及 Pull Request，会自动检查 Rust 格式、运行测试并编译发布版本。仅修改 README 与 `docs/` 不会触发 CI。推送形如 `v0.0.2` 的版本标签后，会自动创建 GitHub Release，并构建以下 Linux GNU 二进制包：
 
-- `x86_64-unknown-linux-gnu`（amd64）
-- `aarch64-unknown-linux-gnu`（arm64）
+- `linux-amd64`（x86_64）
+- `linux-arm64`（aarch64）
 
-每个压缩包包含可执行文件、本说明、`docs/` 部署文档、许可证和 `env.example`，同时提供 `.sha256` 校验文件。下载后可这样校验并解压：
+文件名使用简化的发行包标签：`linux-amd64` 底层对应 Rust target `x86_64-unknown-linux-gnu`，`linux-arm64` 对应 `aarch64-unknown-linux-gnu`。每个压缩包包含可执行文件、本说明、`docs/` 部署文档、许可证和 `env.example`，同时提供 `.sha256` 校验文件。下载后：
 
 ```sh
-sha256sum -c tg-filestreambot-v0.0.1-x86_64-unknown-linux-gnu.tar.gz.sha256
-tar -xzf tg-filestreambot-v0.0.1-x86_64-unknown-linux-gnu.tar.gz
+VERSION=v0.0.2
+sha256sum -c tg-filestreambot-$VERSION-linux-amd64.tar.gz.sha256
+tar -xzf tg-filestreambot-$VERSION-linux-amd64.tar.gz
 ```
 
 Linux 二进制适用于对应架构的 glibc 系统，并需要系统提供 SQLite 运行库；其它环境可使用 Docker 镜像。
@@ -132,7 +134,7 @@ Linux 二进制适用于对应架构的 glibc 系统，并需要系统提供 SQL
 <https://github.com/users/milangree/packages/container/tg-filestreambot-rust>
 
 ```sh
-docker pull ghcr.io/milangree/tg-filestreambot-rust:v0.0.1
+docker pull ghcr.io/milangree/tg-filestreambot-rust:v0.0.2
 ```
 
 仓库中的 `docker-compose.yml` 已默认引用云包 `ghcr.io/milangree/tg-filestreambot-rust:latest`，`docker compose pull && docker compose up -d` 即可运行。需要本地构建时使用 `docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build`。如需免登录拉取，请打开云包页面将可见性改为 Public。
@@ -140,6 +142,6 @@ docker pull ghcr.io/milangree/tg-filestreambot-rust:v0.0.1
 创建并推送版本标签：
 
 ```sh
-git tag v0.0.1
-git push origin v0.0.1
+git tag v0.0.2
+git push origin v0.0.2
 ```

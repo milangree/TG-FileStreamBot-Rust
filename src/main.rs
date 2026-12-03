@@ -36,6 +36,12 @@ async fn main() -> Result<()> {
         )
         .init();
     let config = Arc::new(Config::from_env()?);
+    if config.public_url_is_loopback() {
+        tracing::warn!(
+            public_url = %config.public_url,
+            "PUBLIC_URL 指向本机地址，生成的在线播放/下载链接只能在服务器本机访问；请改为公网可访问地址"
+        );
+    }
     if let Some(parent) = config.session_path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }

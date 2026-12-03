@@ -378,18 +378,29 @@ async fn process_message(
         mime_type,
         file_unique_id: file.file_unique_id,
         owner_id,
+        source_chat_id: message.chat.id,
+        source_message_id: message.message_id,
     };
     state.index.insert(entry).await?;
     let link = format!("{}/stream/{}", state.config.public_url, token);
     let download = format!("{}/download/{}", state.config.public_url, token);
-    let reply = format!(
-        "📁 <b>{}</b>\n💾 {} 字节\n\n▶ <a href=\"{}\">在线播放</a> | ⬇ <a href=\"{}\">下载</a>",
+    let mut reply = format!(
+        "📁 <b>{}</b>\n💾 {}\n\n▶️ 在线播放\n<code>{}</code>\n⬇️ 下载\n<code>{}</code>",
         escape_html(&file_name),
-        file_size,
+        human_size(file_size),
         escape_html(&link),
         escape_html(&download)
     );
-    send_html(http, &state.config, message.chat.id, &reply).await?;
+    if state.config.public_url_is_loopback() {
+        reply.push_str("\n\n⚠️ PUBLIC_URL 仍是本机地址，手机等外部设备无法访问；请在 fsb.env 中改为公网地址并重启。");
+    }
+    let keyboard = serde_json::json!({
+        "inline_keyboard": [[
+            {"text": "▶️ 在线播放", "url": link},
+            {"text": "⬇️ 下载", "url": download}
+        ]]
+    });
+    send_html_with_keyboard(http, &state.config, message.chat.id, &reply, keyboard).await?;
     info!(message_id = message.message_id, archived_id = archived.message_id, %token, %file_name, file_size, "Telegram 文件已归档");
     Ok(())
 }
@@ -435,8 +446,20 @@ async fn send_text(http: &HttpClient, config: &Config, chat_id: i64, text: &str)
     bot_api_call::<SentMessage>(http, config, "sendMessage", &payload).await?;
     Ok(())
 }
-async fn send_html(http: &HttpClient, config: &Config, chat_id: i64, text: &str) -> Result<()> {
-    let payload = serde_json::json!({"chat_id": chat_id, "text": text, "parse_mode": "HTML", "disable_web_page_preview": true});
+async fn send_html_with_keyboard(
+    http: &HttpClient,
+    config: &Config,
+    chat_id: i64,
+    text: &str,
+    reply_markup: serde_json::Value,
+) -> Result<()> {
+    let payload = serde_json::json!({
+        "chat_id": chat_id,
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": true,
+        "reply_markup": reply_markup,
+    });
     bot_api_call::<SentMessage>(http, config, "sendMessage", &payload).await?;
     Ok(())
 }
@@ -472,4 +495,38 @@ fn escape_html(value: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+}
+
+fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64;
+    let mut unit = 0usize;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    let precision = if value >= 100.0 {
+        0
+    } else if value >= 10.0 {
+        1
+    } else {
+        2
+    };
+    format!("{value:.precision$} {}", UNITS[unit])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::human_size;
+
+    #[test]
+    fn formats_human_sizes() {
+        assert_eq!(human_size(0), "0 B");
+        assert_eq!(human_size(1023), "1023 B");
+        assert_eq!(human_size(1024), "1.00 KB");
+        assert_eq!(human_size(1712778239), "1.60 GB");
+    }
 }

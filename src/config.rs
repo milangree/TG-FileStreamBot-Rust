@@ -102,3 +102,18 @@ fn required(name: &str) -> Result<String> {
 fn value(name: &str, default: &str) -> String {
     env::var(name).unwrap_or_else(|_| default.to_owned())
 }
+
+impl Config {
+    pub fn public_url_is_loopback(&self) -> bool {
+        let authority = self
+            .public_url
+            .split("://")
+            .nth(1)
+            .unwrap_or(&self.public_url);
+        let host = authority.split(['/', ':']).next().unwrap_or_default();
+        matches!(
+            host.to_ascii_lowercase().as_str(),
+            "localhost" | "127.0.0.1" | "0.0.0.0"
+        )
+    }
+}

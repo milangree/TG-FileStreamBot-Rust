@@ -4,18 +4,20 @@
 
 ## 选择架构
 
-| 机器架构 | 发行包 target |
-|---|---|
-| x86_64 / amd64 | `x86_64-unknown-linux-gnu` |
-| aarch64 / arm64 | `aarch64-unknown-linux-gnu` |
+| 机器架构 | 发行包标签 | 底层 Rust target |
+|---|---|---|
+| x86_64 / amd64 | `linux-amd64` | `x86_64-unknown-linux-gnu` |
+| aarch64 / arm64 | `linux-arm64` | `aarch64-unknown-linux-gnu` |
+
+发布文件名使用 `linux-amd64` / `linux-arm64`。`unknown` 只是 Rust target 三元组中的 vendor 字段（表示不指定厂商），并非“系统未知”或“不受支持”；下载时以发行包标签为准。
 
 用 `uname -m` 确认。二进制基于 Debian bookworm 构建，要求 glibc 2.36+，并需要系统提供 SQLite 运行库。
 
 ## 下载并校验
 
 ```sh
-VERSION=v0.0.1
-TARGET=x86_64-unknown-linux-gnu     # arm64 换成 aarch64-unknown-linux-gnu
+VERSION=v0.0.2
+TARGET=linux-amd64     # arm64 换成 linux-arm64
 BASE="https://github.com/milangree/TG-FileStreamBot-Rust/releases/download/$VERSION"
 curl -fLO "$BASE/tg-filestreambot-$VERSION-$TARGET.tar.gz"
 curl -fLO "$BASE/tg-filestreambot-$VERSION-$TARGET.tar.gz.sha256"

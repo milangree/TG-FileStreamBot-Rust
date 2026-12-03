@@ -16,6 +16,13 @@ pub struct FileEntry {
     pub mime_type: String,
     pub file_unique_id: String,
     pub owner_id: i64,
+    /// 发送者私聊的 chat id；流式读取优先从这里取回原始消息，
+    /// 因为机器人 MTProto 会话通常拿不到频道的 access_hash。
+    #[serde(default)]
+    pub source_chat_id: i64,
+    /// 原始文件消息在发送者私聊中的消息 id。
+    #[serde(default)]
+    pub source_message_id: i32,
 }
 
 #[derive(Clone)]
