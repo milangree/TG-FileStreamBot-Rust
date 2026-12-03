@@ -60,6 +60,7 @@ struct IncomingMessage {
 struct TgUser {
     id: i64,
     first_name: Option<String>,
+    username: Option<String>,
 }
 #[derive(Debug, Deserialize)]
 struct TgChat {
@@ -91,6 +92,25 @@ struct SentMessage {
 struct FilePath {
     file_size: Option<u64>,
 }
+
+/// 用户身份分级。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Admin,
+    Authorized,
+    Regular,
+}
+
+impl Role {
+    fn title(self) -> &'static str {
+        match self {
+            Role::Admin => "管理员",
+            Role::Authorized => "授权用户",
+            Role::Regular => "普通用户",
+        }
+    }
+}
+
 pub async fn poll(state: AppState) -> Result<()> {
     let http = HttpClient::builder()
         .timeout(Duration::from_secs(60))
@@ -142,7 +162,7 @@ pub async fn poll(state: AppState) -> Result<()> {
             if let Some(callback) = update.callback_query
                 && let Err(error) = process_callback(&http, &state, callback).await
             {
-                warn!(%error, "处理管理员按钮回调失败");
+                warn!(%error, "处理按钮回调失败");
             }
             if let Some(message) = update.message
                 && let Err(error) = process_message(&http, &state, &message).await
@@ -153,82 +173,235 @@ pub async fn poll(state: AppState) -> Result<()> {
     }
 }
 
+// ==================== 身份与命令 ====================
+
+async fn role_of(state: &AppState, user_id: i64) -> Role {
+    if state.config.admin_ids.contains(&user_id) {
+        return Role::Admin;
+    }
+    if state.auth.is_authorized(user_id).await {
+        return Role::Authorized;
+    }
+    Role::Regular
+}
+
+/// 处理四个文本命令入口：/start /help /admin /info。返回 true 表示已消费。
+async fn handle_command(
+    http: &HttpClient,
+    state: &AppState,
+    message: &IncomingMessage,
+    command: &str,
+    user_id: i64,
+) -> Result<bool> {
+    match command {
+        "/start" => {
+            let role = role_of(state, user_id).await;
+            send_start_panel(http, state, message.chat.id, role).await?;
+            Ok(true)
+        }
+        "/help" => {
+            send_html_with_keyboard(
+                http,
+                &state.config,
+                message.chat.id,
+                HELP_TEXT,
+                help_keyboard(),
+            )
+            .await?;
+            Ok(true)
+        }
+        "/info" => {
+            let text = info_text(state, message.from.as_ref(), user_id).await;
+            send_html_with_keyboard(http, &state.config, message.chat.id, &text, info_keyboard())
+                .await?;
+            Ok(true)
+        }
+        "/admin" => {
+            if role_of(state, user_id).await == Role::Admin {
+                send_admin_menu(http, state, message.chat.id).await?;
+            } else {
+                send_text(
+                    http,
+                    &state.config,
+                    message.chat.id,
+                    "该命令仅限管理员使用，请通过 /start 查看可用功能。",
+                )
+                .await?;
+            }
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// 处理管理员对话式输入（授权/取消），返回 true 表示已消费。
+async fn handle_pending_input(
+    http: &HttpClient,
+    state: &AppState,
+    message: &IncomingMessage,
+    user_id: i64,
+) -> Result<bool> {
+    let pending = {
+        let map = state.pending.read().await;
+        map.get(&user_id).cloned()
+    };
+    let Some(pending) = pending else {
+        return Ok(false);
+    };
+    let text = message.text.as_deref().unwrap_or("").trim();
+    if text.is_empty() {
+        return Ok(false);
+    }
+    // 输入 quit 取消当前输入流程
+    if text.eq_ignore_ascii_case("quit") || text.eq_ignore_ascii_case("cancel") {
+        state.pending.write().await.remove(&user_id);
+        send_text(http, &state.config, message.chat.id, "已取消输入。").await?;
+        return Ok(true);
+    }
+    let mut parts = text.split_whitespace();
+    let Ok(target_id) = parts.next().unwrap_or_default().parse::<i64>() else {
+        send_text(
+            http,
+            &state.config,
+            message.chat.id,
+            "请输入数字形式的用户 ID，或输入 quit 取消。",
+        )
+        .await?;
+        return Ok(true);
+    };
+    match pending {
+        crate::PendingInput::Authorize => {
+            let duration = parts.next().and_then(parse_duration);
+            let grant = state.auth.authorize(target_id, duration).await?;
+            send_text(
+                http,
+                &state.config,
+                message.chat.id,
+                &format!("已授权用户 {target_id}：{}", grant.label()),
+            )
+            .await?;
+        }
+        crate::PendingInput::Revoke => {
+            let removed = state.auth.revoke(target_id).await?;
+            send_text(
+                http,
+                &state.config,
+                message.chat.id,
+                &format!(
+                    "已取消用户 {target_id} 的授权{}。",
+                    if removed { "" } else { "（原本未授权）" }
+                ),
+            )
+            .await?;
+        }
+    }
+    state.pending.write().await.remove(&user_id);
+    Ok(true)
+}
+
+// ==================== 回调处理 ====================
+
 async fn process_callback(
     http: &HttpClient,
     state: &AppState,
     callback: CallbackQuery,
 ) -> Result<()> {
-    if !state.config.admin_ids.contains(&callback.from.id) {
-        answer_callback(
+    let user_id = callback.from.id;
+    let role = role_of(state, user_id).await;
+    let action = callback.data.as_deref().unwrap_or_default();
+
+    // 通用操作：无权限要求
+    if action == "noop" {
+        answer_callback(http, state, &callback.id, "当前参数值", false).await?;
+        return Ok(());
+    }
+    if action == "close" {
+        answer_callback(http, state, &callback.id, "面板已关闭", false).await?;
+        if let Some(message) = callback.message {
+            delete_message(http, state, message.chat.id, message.message_id).await?;
+        }
+        return Ok(());
+    }
+
+    // 导航：回主菜单（按身份）、帮助、个人信息
+    if matches!(action, "nav:home" | "nav:help" | "nav:info") {
+        let (text, markup) = match action {
+            "nav:home" => start_panel(state, role).await,
+            "nav:help" => (HELP_TEXT.to_owned(), help_keyboard()),
+            _ => (
+                info_text(state, Some(&callback.from), user_id).await,
+                info_keyboard(),
+            ),
+        };
+        edit_panel(http, state, &callback, text, markup).await?;
+        return Ok(());
+    }
+
+    if role != Role::Admin {
+        answer_callback(http, state, &callback.id, "此操作仅限管理员使用", true).await?;
+        return Ok(());
+    }
+
+    // 管理员：进入二级菜单
+    if let Some(menu) = action.strip_prefix("menu:") {
+        let (text, markup) = match menu {
+            "performance" => performance_panel(state).await,
+            "types" => types_panel(state).await,
+            "auth" => auth_panel(state).await,
+            "service" => service_panel(state).await,
+            _ => admin_panel(state).await,
+        };
+        edit_panel(http, state, &callback, text, markup).await?;
+        return Ok(());
+    }
+
+    // 管理员：对话式输入
+    if matches!(action, "input:authorize" | "input:revoke") {
+        let pending = if action == "input:authorize" {
+            crate::PendingInput::Authorize
+        } else {
+            crate::PendingInput::Revoke
+        };
+        state.pending.write().await.insert(user_id, pending);
+        answer_callback(http, state, &callback.id, "请发送用户 ID", false).await?;
+        send_text(
             http,
-            state,
-            &callback.id,
-            "此菜单仅限机器人管理员使用",
-            true,
+            &state.config,
+            callback.message.map(|m| m.chat.id).unwrap_or(user_id),
+            "请发送用户 ID（授权可附时长，如 `123456 7d`）。发送 quit 取消。",
         )
         .await?;
         return Ok(());
     }
-    let action = callback.data.as_deref().unwrap_or_default();
-    let Some(action) = action.strip_prefix("admin:") else {
-        answer_callback(http, state, &callback.id, "无效的管理操作", true).await?;
-        return Ok(());
-    };
-    if action == "noop" {
-        answer_callback(http, state, &callback.id, "这是当前参数值", false).await?;
+
+    // 管理员：查看授权列表
+    if action == "auth:list" {
+        let (text, markup) = auth_list_panel(state).await;
+        edit_panel(http, state, &callback, text, markup).await?;
         return Ok(());
     }
-    if action == "close" {
-        answer_callback(http, state, &callback.id, "已关闭管理面板", false).await?;
-        if let Some(message) = callback.message {
-            let payload = serde_json::json!({
-                "chat_id": message.chat.id,
-                "message_id": message.message_id,
-            });
-            bot_api_call::<bool>(http, &state.config, "deleteMessage", &payload).await?;
-        }
+
+    // 管理员：白名单开关（即时生效）
+    if action == "whitelist:toggle" {
+        let enabled = state.auth.toggle_whitelist().await?;
+        answer_callback(
+            http,
+            state,
+            &callback.id,
+            if enabled {
+                "已开启白名单模式"
+            } else {
+                "已关闭白名单模式"
+            },
+            false,
+        )
+        .await?;
+        let (text, markup) = auth_panel(state).await;
+        edit_panel(http, state, &callback, text, markup).await?;
         return Ok(());
     }
-    // 授权与文件类型子菜单：不写入 AdminSettings，直接刷新面板
-    if matches!(action, "authhelp" | "authlist" | "authback" | "types") {
-        let settings = state.admin.snapshot().await;
-        let (text, markup) = match action {
-            "types" => (
-                "🗂 <b>接收文件类型开关</b>\n\n点击按钮开启/关闭对应类型，关闭后该类型文件不再生成任务。".to_owned(),
-                file_type_keyboard(&settings),
-            ),
-            "authhelp" => (
-                "🔐 <b>用户授权管理</b>\n\n直接发送以下命令：\n• <code>/auth &lt;用户ID&gt; [时长]</code> 授权，时长如 30m／2h／7d，不填为永久\n• <code>/unauth &lt;用户ID&gt;</code> 取消授权\n• <code>/authlist</code> 查看授权列表\n• <code>/whitelist</code> 切换白名单模式\n\n白名单模式下仅授权用户可使用机器人。".to_owned(),
-                admin_keyboard(&settings),
-            ),
-            "authlist" => {
-                let grants = state.auth.list().await;
-                let mode = if state.auth.whitelist_mode().await {
-                    "白名单模式"
-                } else {
-                    "开放模式"
-                };
-                let mut lines = vec![format!("📋 <b>授权列表</b>｜{mode}｜共 {} 人", grants.len())];
-                for (id, grant) in grants {
-                    lines.push(format!("• {id} - {}", grant.label()));
-                }
-                (lines.join("\n"), admin_keyboard(&settings))
-            }
-            _ => (admin_menu_text(&settings, state.auth.whitelist_mode().await), admin_keyboard(&settings)),
-        };
-        answer_callback(http, state, &callback.id, "已刷新", false).await?;
-        if let Some(message) = callback.message {
-            let payload = serde_json::json!({
-                "chat_id": message.chat.id,
-                "message_id": message.message_id,
-                "text": text,
-                "parse_mode": "HTML",
-                "reply_markup": markup,
-            });
-            bot_api_call::<SentMessage>(http, &state.config, "editMessageText", &payload).await?;
-        }
-        return Ok(());
-    }
+
+    // 管理员：修改设置项
     let result = {
         let _stream_gate = state.stream_gate.lock().await;
         state.admin.update(action).await
@@ -248,19 +421,294 @@ async fn process_callback(
         }
     };
     answer_callback(http, state, &callback.id, "设置已保存", false).await?;
-    if let Some(message) = callback.message {
-        // 文件类型切换后停留在类型子菜单，方便连续开关
-        let (text, markup) = if action.starts_with("type:") {
-            (
-                "🗂 <b>接收文件类型开关</b>\n\n点击按钮开启/关闭对应类型，关闭后该类型文件不再生成任务。".to_owned(),
-                file_type_keyboard(&settings),
+    // 根据当前动作刷新对应的二级菜单
+    let (text, markup) = if action.starts_with("type:") {
+        types_panel(state).await
+    } else if action.starts_with("concurrency:")
+        || action.starts_with("timeout:")
+        || action.starts_with("retry:")
+        || action == "tune"
+        || action == "reset"
+    {
+        performance_panel_with(state, &settings).await
+    } else if matches!(action, "pause" | "uploads" | "stream" | "download") {
+        service_panel_with(state, &settings).await
+    } else {
+        admin_panel(state).await
+    };
+    edit_panel(http, state, &callback, text, markup).await?;
+    Ok(())
+}
+
+// ==================== 面板渲染 ====================
+
+async fn start_panel(state: &AppState, role: Role) -> (String, serde_json::Value) {
+    let name_hint = match role {
+        Role::Admin => "管理员",
+        Role::Authorized => "授权用户",
+        Role::Regular => "用户",
+    };
+    let feature_line = match role {
+        Role::Admin | Role::Authorized => {
+            "发送文件、照片、音频或视频，即可生成在线播放与下载链接。"
+        }
+        Role::Regular => {
+            if state.auth.whitelist_mode().await {
+                "当前为白名单模式，你的账号尚未获得授权。发送 /info 查看状态。"
+            } else {
+                "发送文件、照片、音频或视频，即可生成在线播放与下载链接。"
+            }
+        }
+    };
+    let text = format!(
+        "<b>文件下载机器人</b>\n\n身份：{}\n\n{}\n\n使用 /help 查看说明，/info 查看个人信息。",
+        name_hint, feature_line
+    );
+    let mut rows: Vec<serde_json::Value> = Vec::new();
+    if role == Role::Admin {
+        rows.push(serde_json::json!([nav_button(
+            "管理面板",
+            "admin:menu:admin"
+        )]));
+    }
+    rows.push(serde_json::json!([
+        nav_button("帮助", "admin:nav:help"),
+        nav_button("个人信息", "admin:nav:info"),
+    ]));
+    rows.push(serde_json::json!([nav_button("关闭", "admin:close")]));
+    (text, serde_json::json!({"inline_keyboard": rows}))
+}
+
+const HELP_TEXT: &str = "<b>帮助说明</b>\n\n发送文件、照片、音频或视频，机器人会生成在线播放与下载链接。\n\n命令入口：\n/start 主菜单\n/help 本说明\n/info 个人信息\n/admin 管理面板（仅管理员）\n\n其余配置操作均通过按钮完成。";
+
+async fn send_start_panel(
+    http: &HttpClient,
+    state: &AppState,
+    chat_id: i64,
+    role: Role,
+) -> Result<()> {
+    let (text, markup) = start_panel(state, role).await;
+    send_html_with_keyboard(http, &state.config, chat_id, &text, markup).await?;
+    Ok(())
+}
+
+async fn info_text(state: &AppState, from: Option<&TgUser>, user_id: i64) -> String {
+    let role = role_of(state, user_id).await;
+    let name = from.and_then(|u| u.first_name.as_deref()).unwrap_or("未知");
+    let username = from
+        .and_then(|u| u.username.as_deref())
+        .map(|u| format!("@{u}"))
+        .unwrap_or_else(|| "未设置".to_owned());
+    let auth_status = match state.auth.grant_label(user_id).await {
+        Some(label) => format!("已授权（{label}）"),
+        None => {
+            if state.auth.whitelist_mode().await {
+                "未授权（白名单模式不可用）".to_owned()
+            } else {
+                "未授权（开放模式可用）".to_owned()
+            }
+        }
+    };
+    format!(
+        "<b>个人信息</b>\n\n姓名：{}\n用户名：{}\n用户 ID：<code>{}</code>\n身份：{}\n授权状态：{}",
+        escape_html(name),
+        escape_html(&username),
+        user_id,
+        role.title(),
+        auth_status
+    )
+}
+
+async fn admin_panel(state: &AppState) -> (String, serde_json::Value) {
+    let settings = state.admin.snapshot().await;
+    let mode = if state.auth.whitelist_mode().await {
+        "仅授权用户可用"
+    } else {
+        "所有用户可用"
+    };
+    let text = format!(
+        "<b>管理面板</b>\n\n服务：{}\n文件接收：{}\n在线播放：{}\n文件下载：{}\n授权模式：{}\n\n请选择一个分类进入配置。",
+        on_off(!settings.paused),
+        on_off(settings.accepting_uploads),
+        on_off(settings.stream_enabled),
+        on_off(settings.download_enabled),
+        mode,
+    );
+    let markup = serde_json::json!({"inline_keyboard": [
+        [nav_button("服务开关", "admin:menu:service"), nav_button("性能配置", "admin:menu:performance")],
+        [nav_button("接收类型", "admin:menu:types"), nav_button("用户授权", "admin:menu:auth")],
+        [nav_button("返回主菜单", "admin:nav:home"), nav_button("关闭", "admin:close")],
+    ]});
+    (text, markup)
+}
+
+async fn send_admin_menu(http: &HttpClient, state: &AppState, chat_id: i64) -> Result<()> {
+    let (text, markup) = admin_panel(state).await;
+    send_html_with_keyboard(http, &state.config, chat_id, &text, markup).await?;
+    Ok(())
+}
+
+async fn service_panel(state: &AppState) -> (String, serde_json::Value) {
+    let s = state.admin.snapshot().await;
+    service_panel_with(state, &s).await
+}
+
+async fn service_panel_with(_state: &AppState, s: &AdminSettings) -> (String, serde_json::Value) {
+    let text = format!(
+        "<b>服务开关</b>\n\n总服务：{}\n文件接收：{}\n在线播放：{}\n文件下载：{}",
+        on_off(!s.paused),
+        on_off(s.accepting_uploads),
+        on_off(s.stream_enabled),
+        on_off(s.download_enabled),
+    );
+    let markup = serde_json::json!({"inline_keyboard": [
+        [nav_button(&format!("总服务 {}", state_mark(!s.paused)), "admin:pause"),
+         nav_button(&format!("文件接收 {}", state_mark(s.accepting_uploads)), "admin:uploads")],
+        [nav_button(&format!("在线播放 {}", state_mark(s.stream_enabled)), "admin:stream"),
+         nav_button(&format!("文件下载 {}", state_mark(s.download_enabled)), "admin:download")],
+        [nav_button("返回管理面板", "admin:menu:admin"), nav_button("关闭", "admin:close")],
+    ]});
+    (text, markup)
+}
+
+async fn performance_panel(state: &AppState) -> (String, serde_json::Value) {
+    let s = state.admin.snapshot().await;
+    performance_panel_with(state, &s).await
+}
+
+async fn performance_panel_with(
+    _state: &AppState,
+    s: &AdminSettings,
+) -> (String, serde_json::Value) {
+    let text = format!(
+        "<b>性能配置</b>\n\n最大并发：<code>{}</code>\n读取超时：<code>{}</code> 秒\n重试次数：<code>{}</code>\n\n自动调优会根据设备 CPU 与内存重新设置以上三项。",
+        s.stream_concurrency, s.stream_timeout_sec, s.stream_max_retries
+    );
+    let markup = serde_json::json!({"inline_keyboard": [
+        [nav_button("－", "admin:concurrency:-"), nav_button(&format!("并发 {}", s.stream_concurrency), "admin:noop"), nav_button("＋", "admin:concurrency:+")],
+        [nav_button("－", "admin:timeout:-"), nav_button(&format!("超时 {}s", s.stream_timeout_sec), "admin:noop"), nav_button("＋", "admin:timeout:+")],
+        [nav_button("－", "admin:retry:-"), nav_button(&format!("重试 {}", s.stream_max_retries), "admin:noop"), nav_button("＋", "admin:retry:+")],
+        [nav_button("自动调优", "admin:tune"), nav_button("恢复默认", "admin:reset")],
+        [nav_button("返回管理面板", "admin:menu:admin"), nav_button("关闭", "admin:close")],
+    ]});
+    (text, markup)
+}
+
+async fn types_panel(state: &AppState) -> (String, serde_json::Value) {
+    let s = state.admin.snapshot().await;
+    let lines: Vec<String> = FILE_TYPE_KEYS
+        .chunks(4)
+        .map(|chunk| {
+            chunk
+                .iter()
+                .map(|key| {
+                    let mark = if s.type_enabled(key) {
+                        "[开]"
+                    } else {
+                        "[关]"
+                    };
+                    format!("{}{}", mark, file_type_label(key))
+                })
+                .collect::<Vec<_>>()
+                .join("  ")
+        })
+        .collect();
+    let text = format!(
+        "<b>接收类型</b>\n\n{}\n\n关闭后该类型文件不再生成任务。",
+        lines.join("\n")
+    );
+    let mut rows: Vec<serde_json::Value> = FILE_TYPE_KEYS
+        .chunks(2)
+        .map(|chunk| {
+            serde_json::json!(
+                chunk
+                    .iter()
+                    .map(|key| {
+                        let mark = if s.type_enabled(key) {
+                            "[开]"
+                        } else {
+                            "[关]"
+                        };
+                        nav_button(
+                            &format!("{}{}", mark, file_type_label(key)),
+                            &format!("admin:type:{key}"),
+                        )
+                    })
+                    .collect::<Vec<_>>()
             )
-        } else {
-            (
-                admin_menu_text(&settings, state.auth.whitelist_mode().await),
-                admin_keyboard(&settings),
-            )
-        };
+        })
+        .collect();
+    rows.push(serde_json::json!([
+        nav_button("返回管理面板", "admin:menu:admin"),
+        nav_button("关闭", "admin:close"),
+    ]));
+    (text, serde_json::json!({"inline_keyboard": rows}))
+}
+
+async fn auth_panel(state: &AppState) -> (String, serde_json::Value) {
+    let mode = if state.auth.whitelist_mode().await {
+        "仅授权用户可用"
+    } else {
+        "所有用户可用"
+    };
+    let count = state.auth.count().await;
+    let text = format!(
+        "<b>用户授权</b>\n\n授权模式：{}\n有效授权：{} 人\n\n授权与取消通过按钮发起，随后发送用户 ID 完成。",
+        mode, count
+    );
+    let markup = serde_json::json!({"inline_keyboard": [
+        [nav_button("授权用户", "admin:input:authorize"), nav_button("取消授权", "admin:input:revoke")],
+        [nav_button("授权列表", "admin:auth:list"),
+         nav_button(&format!("白名单 {}", if state.auth.whitelist_mode().await { "关闭" } else { "开启" }), "admin:whitelist:toggle")],
+        [nav_button("返回管理面板", "admin:menu:admin"), nav_button("关闭", "admin:close")],
+    ]});
+    (text, markup)
+}
+
+async fn auth_list_panel(state: &AppState) -> (String, serde_json::Value) {
+    let grants = state.auth.list().await;
+    let mode = if state.auth.whitelist_mode().await {
+        "白名单模式"
+    } else {
+        "开放模式"
+    };
+    let mut lines = vec![format!(
+        "<b>授权列表</b>\n\n模式：{}　共 {} 人",
+        mode,
+        grants.len()
+    )];
+    for (id, grant) in grants {
+        lines.push(format!("• {id} - {}", grant.label()));
+    }
+    let markup = serde_json::json!({"inline_keyboard": [
+        [nav_button("返回用户授权", "admin:menu:auth"), nav_button("关闭", "admin:close")],
+    ]});
+    (lines.join("\n"), markup)
+}
+
+// ==================== 通用发送/编辑辅助 ====================
+
+fn nav_button(text: &str, action: &str) -> serde_json::Value {
+    serde_json::json!({"text": text, "callback_data": action})
+}
+
+fn on_off(enabled: bool) -> &'static str {
+    if enabled { "开启" } else { "关闭" }
+}
+
+fn state_mark(enabled: bool) -> &'static str {
+    if enabled { "[开]" } else { "[关]" }
+}
+
+async fn edit_panel(
+    http: &HttpClient,
+    state: &AppState,
+    callback: &CallbackQuery,
+    text: String,
+    markup: serde_json::Value,
+) -> Result<()> {
+    answer_callback(http, state, &callback.id, "已更新", false).await?;
+    if let Some(message) = &callback.message {
         let payload = serde_json::json!({
             "chat_id": message.chat.id,
             "message_id": message.message_id,
@@ -273,108 +721,14 @@ async fn process_callback(
     Ok(())
 }
 
-fn admin_menu_text(settings: &AdminSettings, whitelist_mode: bool) -> String {
-    let status = |enabled| if enabled { "开启" } else { "关闭" };
-    let auth_mode = if whitelist_mode {
-        "仅授权用户可用"
-    } else {
-        "所有用户可用"
-    };
-    let type_lines: Vec<String> = FILE_TYPE_KEYS
-        .chunks(4)
-        .map(|chunk| {
-            chunk
-                .iter()
-                .map(|key| {
-                    let mark = if settings.type_enabled(key) {
-                        "✅"
-                    } else {
-                        "❌"
-                    };
-                    format!("{}{}", mark, file_type_label(key))
-                })
-                .collect::<Vec<_>>()
-                .join("  ")
-        })
-        .collect();
-    format!(
-        "⚙️ <b>机器人管理面板</b>\n\n服务：{}\n文件接收：{}\n在线播放：{}\n文件下载：{}\n最大并发：{}\n读取超时：{} 秒\n重试次数：{}\n授权模式：{}\n\n接收类型：\n{}\n\n点击下方按钮调整设置。用户授权命令：<code>/auth</code> 授权 · <code>/unauth</code> 取消 · <code>/authlist</code> 列表 · <code>/whitelist</code> 白名单。",
-        status(!settings.paused),
-        status(settings.accepting_uploads),
-        status(settings.stream_enabled),
-        status(settings.download_enabled),
-        settings.stream_concurrency,
-        settings.stream_timeout_sec,
-        settings.stream_max_retries,
-        auth_mode,
-        type_lines.join("\n"),
-    )
-}
-
-fn admin_keyboard(settings: &AdminSettings) -> serde_json::Value {
-    let button = |text: String, action: &str| {
-        serde_json::json!({
-            "text": text, "callback_data": format!("admin:{action}"),
-        })
-    };
-    let flag = |enabled: bool| if enabled { "●" } else { "○" };
-    serde_json::json!({"inline_keyboard": [
-        [button(format!("{} 服务 {}", flag(!settings.paused), if settings.paused { "启动" } else { "暂停" }), "pause")],
-        [button(format!("{} 文件接收 {}", flag(settings.accepting_uploads), if settings.accepting_uploads { "暂停" } else { "开启" }), "uploads")],
-        [button(format!("{} 播放 {}", flag(settings.stream_enabled), if settings.stream_enabled { "关闭" } else { "开启" }), "stream"),
-         button(format!("{} 下载 {}", flag(settings.download_enabled), if settings.download_enabled { "关闭" } else { "开启" }), "download")],
-        [button("－".into(), "concurrency:-"), button(format!("并发 {}", settings.stream_concurrency), "noop"), button("＋".into(), "concurrency:+")],
-        [button("－".into(), "timeout:-"), button(format!("超时 {}s", settings.stream_timeout_sec), "noop"), button("＋".into(), "timeout:+")],
-        [button("－".into(), "retry:-"), button(format!("重试 {}", settings.stream_max_retries), "noop"), button("＋".into(), "retry:+")],
-        [button("自动调优".into(), "tune"), button("恢复默认".into(), "reset")],
-        [button("用户授权".into(), "authhelp"), button("授权列表".into(), "authlist")],
-        [button("接收类型开关".into(), "types"), button("❌ 关闭".into(), "close")],
-    ]})
-}
-
-/// 生成文件类型开关按钮，每种类型一个切换按钮。
-fn file_type_keyboard(settings: &AdminSettings) -> serde_json::Value {
-    let button = |text: String, action: &str| {
-        serde_json::json!({
-            "text": text, "callback_data": format!("admin:{action}"),
-        })
-    };
-    let mut rows: Vec<serde_json::Value> = FILE_TYPE_KEYS
-        .chunks(2)
-        .map(|chunk| {
-            serde_json::json!(
-                chunk
-                    .iter()
-                    .map(|key| {
-                        let mark = if settings.type_enabled(key) {
-                            "✅"
-                        } else {
-                            "❌"
-                        };
-                        button(
-                            format!("{mark}{}", file_type_label(key)),
-                            &format!("type:{key}"),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            )
-        })
-        .collect();
-    rows.push(serde_json::json!([
-        button("返回主菜单".into(), "authback"),
-        button("❌ 关闭".into(), "close"),
-    ]));
-    serde_json::json!({"inline_keyboard": rows})
-}
-
-async fn send_admin_menu(http: &HttpClient, state: &AppState, chat_id: i64) -> Result<()> {
-    let settings = state.admin.snapshot().await;
-    let whitelist_mode = state.auth.whitelist_mode().await;
-    let payload = serde_json::json!({
-        "chat_id": chat_id, "text": admin_menu_text(&settings, whitelist_mode), "parse_mode": "HTML",
-        "reply_markup": admin_keyboard(&settings), "disable_web_page_preview": true,
-    });
-    bot_api_call::<SentMessage>(http, &state.config, "sendMessage", &payload).await?;
+async fn delete_message(
+    http: &HttpClient,
+    state: &AppState,
+    chat_id: i64,
+    message_id: i32,
+) -> Result<()> {
+    let payload = serde_json::json!({"chat_id": chat_id, "message_id": message_id});
+    bot_api_call::<bool>(http, &state.config, "deleteMessage", &payload).await?;
     Ok(())
 }
 
@@ -392,100 +746,18 @@ async fn answer_callback(
     Ok(())
 }
 
-/// 处理管理员的文本命令。返回 true 表示命令已被消费。
-async fn handle_admin_command(
-    http: &HttpClient,
-    state: &AppState,
-    chat_id: i64,
-    text: &str,
-) -> Result<bool> {
-    let mut parts = text.split_whitespace();
-    let command = parts
-        .next()
-        .unwrap_or_default()
-        .split('@')
-        .next()
-        .unwrap_or_default();
-    match command {
-        "/auth" | "/allow" => {
-            let Some(arg) = parts.next() else {
-                send_text(
-                    http,
-                    &state.config,
-                    chat_id,
-                    "用法：/auth <用户ID> [时长]\n时长示例：30m、2h、7d；不填则永久授权。",
-                )
-                .await?;
-                return Ok(true);
-            };
-            let Ok(user_id) = arg.parse::<i64>() else {
-                send_text(http, &state.config, chat_id, "用户 ID 必须是数字。").await?;
-                return Ok(true);
-            };
-            let duration = parts.next().and_then(parse_duration);
-            let grant = state.auth.authorize(user_id, duration).await?;
-            send_text(
-                http,
-                &state.config,
-                chat_id,
-                &format!("已授权用户 {user_id}：{}", grant.label()),
-            )
-            .await?;
-            Ok(true)
-        }
-        "/unauth" | "/revoke" | "/deny" => {
-            let Some(arg) = parts.next() else {
-                send_text(http, &state.config, chat_id, "用法：/unauth <用户ID>").await?;
-                return Ok(true);
-            };
-            let Ok(user_id) = arg.parse::<i64>() else {
-                send_text(http, &state.config, chat_id, "用户 ID 必须是数字。").await?;
-                return Ok(true);
-            };
-            let removed = state.auth.revoke(user_id).await?;
-            send_text(
-                http,
-                &state.config,
-                chat_id,
-                &format!(
-                    "已取消用户 {user_id} 的授权{}。",
-                    if removed { "" } else { "（原本未授权）" }
-                ),
-            )
-            .await?;
-            Ok(true)
-        }
-        "/authlist" | "/users" => {
-            let grants = state.auth.list().await;
-            let mode = if state.auth.whitelist_mode().await {
-                "白名单模式（仅授权用户可用）"
-            } else {
-                "开放模式（所有用户可用，授权仅记录）"
-            };
-            let mut lines = vec![format!("授权列表｜{mode}｜共 {} 人", grants.len())];
-            for (id, grant) in grants {
-                lines.push(format!("• {id} - {}", grant.label()));
-            }
-            send_text(http, &state.config, chat_id, &lines.join("\n")).await?;
-            Ok(true)
-        }
-        "/whitelist" => {
-            let enabled = state.auth.toggle_whitelist().await?;
-            send_text(
-                http,
-                &state.config,
-                chat_id,
-                if enabled {
-                    "已开启白名单模式：仅已授权用户可使用机器人。"
-                } else {
-                    "已关闭白名单模式：所有用户均可使用机器人。"
-                },
-            )
-            .await?;
-            Ok(true)
-        }
-        _ => Ok(false),
-    }
+fn help_keyboard() -> serde_json::Value {
+    serde_json::json!({"inline_keyboard": [
+        [nav_button("返回主菜单", "admin:nav:home"), nav_button("个人信息", "admin:nav:info")],
+        [nav_button("关闭", "admin:close")],
+    ]})
+}
+
+fn info_keyboard() -> serde_json::Value {
+    serde_json::json!({"inline_keyboard": [
+        [nav_button("返回主菜单", "admin:nav:home"), nav_button("帮助", "admin:nav:help")],
+        [nav_button("关闭", "admin:close")],
+    ]})
 }
 
 /// 解析时长：30m / 2h / 7d / 12（纯数字按分钟）
@@ -500,6 +772,8 @@ fn parse_duration(value: &str) -> Option<i64> {
     num.parse::<i64>().ok().map(|n| n * unit).filter(|s| *s > 0)
 }
 
+// ==================== 消息处理 ====================
+
 async fn process_message(
     http: &HttpClient,
     state: &AppState,
@@ -513,29 +787,26 @@ async fn process_message(
         .as_ref()
         .map(|u| u.id)
         .unwrap_or(message.chat.id);
-    let is_admin = state.config.admin_ids.contains(&owner_id);
+
     if let Some(text) = message.text.as_deref() {
-        if text == "/admin" || text.starts_with("/admin ") {
-            if is_admin {
-                send_admin_menu(http, state, message.chat.id).await?;
-            } else {
-                send_text(
-                    http,
-                    &state.config,
-                    message.chat.id,
-                    "该命令仅限管理员使用。请先配置 ADMIN_IDS。",
-                )
-                .await?;
-            }
-            return Ok(());
-        }
-        // 管理员授权命令
-        if is_admin && text.starts_with('/') {
-            if handle_admin_command(http, state, message.chat.id, text).await? {
+        let command = text
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .split('@')
+            .next()
+            .unwrap_or_default();
+        if matches!(command, "/start" | "/help" | "/admin" | "/info") {
+            if handle_command(http, state, message, command, owner_id).await? {
                 return Ok(());
             }
         }
+        // 管理员对话式输入优先于其他处理
+        if handle_pending_input(http, state, message, owner_id).await? {
+            return Ok(());
+        }
     }
+
     // 授权检查：白名单模式下仅允许已授权用户使用
     if !state.auth.is_allowed(owner_id).await {
         return Ok(());
@@ -553,7 +824,6 @@ async fn process_message(
         }
         return Ok(());
     }
-    // 文件类型开关：被关闭的类型不生成任务
     if let Some(type_key) = file_type_of(message)
         && !settings.type_enabled(type_key)
     {
@@ -570,23 +840,6 @@ async fn process_message(
         return Ok(());
     }
     let Some(file) = extract_file(message) else {
-        if message.text.as_deref() == Some("/start") {
-            let name = message
-                .from
-                .as_ref()
-                .and_then(|u| u.first_name.as_deref())
-                .unwrap_or("朋友");
-            let greeting = if state.config.admin_ids.contains(&owner_id) {
-                format!(
-                    "你好，{name}！发送文件即可生成链接。管理员可使用 /admin 打开功能设置面板。"
-                )
-            } else {
-                format!(
-                    "你好，{name}！请发送文件、照片、音频或视频，我会为你生成在线播放和下载链接。"
-                )
-            };
-            send_text(http, &state.config, message.chat.id, &greeting).await?;
-        }
         return Ok(());
     };
 
@@ -639,29 +892,20 @@ async fn process_message(
         source_message_id: message.message_id,
     };
     state.index.insert(entry).await?;
-    let encoded_file_name = urlencoding::encode(&file_name);
-    let link = format!(
-        "{}/stream/{}/{}",
-        state.config.public_url, token, encoded_file_name
-    );
-    let download = format!(
-        "{}/download/{}/{}",
-        state.config.public_url, token, encoded_file_name
-    );
+    // 下载链接只使用随机 hash，文件名由服务端 Content-Disposition 自动识别
+    let download = format!("{}/download/{}", state.config.public_url, token);
     let mut reply = format!(
-        "📁 <b>{}</b>\n💾 {}\n\n▶️ 在线播放\n<code>{}</code>\n⬇️ 下载\n<code>{}</code>",
+        "文件名：<code>{}</code>\n文件大小：<code>{}</code>\n下载地址：<code>{}</code>",
         escape_html(&file_name),
         human_size(file_size),
-        escape_html(&link),
         escape_html(&download)
     );
     if state.config.public_url_is_loopback() {
-        reply.push_str("\n\n⚠️ PUBLIC_URL 仍是本机地址，手机等外部设备无法访问；请在 fsb.env 中改为公网地址并重启。");
+        reply.push_str("\n\nPUBLIC_URL 仍是本机地址，手机等外部设备无法访问；请在 fsb.env 中改为公网地址并重启。");
     }
     let keyboard = serde_json::json!({
         "inline_keyboard": [[
-            {"text": "▶️ 在线播放", "url": link},
-            {"text": "⬇️ 下载", "url": download}
+            {"text": "下载", "url": download}
         ]]
     });
     send_html_with_keyboard(http, &state.config, message.chat.id, &reply, keyboard).await?;
@@ -672,7 +916,6 @@ async fn process_message(
 /// 判定消息所属的文件类型键，用于按类型开关接收。
 fn file_type_of(message: &IncomingMessage) -> Option<&'static str> {
     if message.document.is_some() {
-        // 文档里再细分压缩包：按文件扩展名或 MIME 判断
         let candidate = message
             .document
             .as_ref()
@@ -759,6 +1002,7 @@ async fn send_text(http: &HttpClient, config: &Config, chat_id: i64, text: &str)
     bot_api_call::<SentMessage>(http, config, "sendMessage", &payload).await?;
     Ok(())
 }
+
 async fn send_html_with_keyboard(
     http: &HttpClient,
     config: &Config,
@@ -833,7 +1077,7 @@ fn human_size(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::human_size;
+    use super::{human_size, parse_duration};
 
     #[test]
     fn formats_human_sizes() {
@@ -841,5 +1085,15 @@ mod tests {
         assert_eq!(human_size(1023), "1023 B");
         assert_eq!(human_size(1024), "1.00 KB");
         assert_eq!(human_size(1712778239), "1.60 GB");
+    }
+
+    #[test]
+    fn parses_durations() {
+        assert_eq!(parse_duration("30m"), Some(1800));
+        assert_eq!(parse_duration("2h"), Some(7200));
+        assert_eq!(parse_duration("7d"), Some(604800));
+        assert_eq!(parse_duration("12"), Some(720));
+        assert_eq!(parse_duration("0m"), None);
+        assert_eq!(parse_duration("abc"), None);
     }
 }

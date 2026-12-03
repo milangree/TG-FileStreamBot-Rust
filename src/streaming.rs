@@ -443,17 +443,9 @@ async fn notify_owner(state: &AppState, entry: &FileEntry, reason: &str) {
     if entry.owner_id == 0 {
         return;
     }
-    let encoded_file_name = urlencoding::encode(&entry.file_name);
     let text = format!(
-        "⚠️ 文件读取失败\n📁 {}\n原因：{}\n\n在线播放：{}/stream/{}/{}\n下载：{}/download/{}/{}",
-        entry.file_name,
-        reason,
-        state.config.public_url,
-        entry.token,
-        encoded_file_name,
-        state.config.public_url,
-        entry.token,
-        encoded_file_name
+        "文件读取失败\n文件：{}\n原因：{}\n下载地址：{}/download/{}",
+        entry.file_name, reason, state.config.public_url, entry.token
     );
     let url = format!(
         "https://api.telegram.org/bot{}/sendMessage",

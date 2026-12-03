@@ -15,9 +15,22 @@ use grammers_session::{
     storages::SqliteSession,
     types::{PeerId, PeerRef},
 };
-use std::sync::{Arc, atomic::AtomicUsize};
+use std::{
+    collections::HashMap,
+    sync::{Arc, atomic::AtomicUsize},
+};
 use store::FileIndex;
+use tokio::sync::RwLock;
 use tracing::info;
+
+/// 管理员对话式输入状态：点击按钮后，下一条文本消息按此状态解析。
+#[derive(Clone, Debug)]
+pub enum PendingInput {
+    /// 授权：下一条文本为用户 ID（可跟时长）
+    Authorize,
+    /// 取消授权
+    Revoke,
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -29,6 +42,7 @@ pub struct AppState {
     pub auth: AuthControl,
     pub stream_gate: Arc<tokio::sync::Mutex<()>>,
     pub stream_active: Arc<AtomicUsize>,
+    pub pending: Arc<RwLock<HashMap<i64, PendingInput>>>,
 }
 
 #[tokio::main]
@@ -98,6 +112,7 @@ async fn main() -> Result<()> {
         index,
         admin,
         auth,
+        pending: Arc::new(RwLock::new(HashMap::new())),
     };
 
     let bot_state = state.clone();

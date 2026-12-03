@@ -125,6 +125,28 @@ impl AuthControl {
         }
     }
 
+    /// 检查用户是否有明确的授权记录（不受白名单模式影响），用于身份区分
+    pub async fn is_authorized(&self, user_id: i64) -> bool {
+        let store = self.store.read().await;
+        match store.users.get(&user_id) {
+            Some(None) => true,
+            Some(Some(expires_at)) => *expires_at > now_sec(),
+            None => false,
+        }
+    }
+
+    /// 返回用户的授权展示文本；未授权返回 None
+    pub async fn grant_label(&self, user_id: i64) -> Option<String> {
+        let store = self.store.read().await;
+        match store.users.get(&user_id) {
+            Some(None) => Some("永久授权".to_owned()),
+            Some(Some(expires_at)) if *expires_at > now_sec() => {
+                Some(format!("剩余 {}", human_duration(expires_at - now_sec())))
+            }
+            _ => None,
+        }
+    }
+
     /// 授权用户；seconds 为 None 表示永久
     pub async fn authorize(&self, user_id: i64, seconds: Option<i64>) -> Result<Grant> {
         let mut store = self.store.write().await;
