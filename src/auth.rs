@@ -84,36 +84,61 @@ impl Default for AuthStore {
 }
 
 impl AuthControl {
-    pub async fn open(path: PathBuf, initial_users: &HashSet<i64>) -> Result<Self> {
+    pub async fn open(
+        path: PathBuf,
+        initial_users: &HashSet<i64>,
+        admin_ids: &HashSet<i64>,
+    ) -> Result<Self> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .await
                 .with_context(|| format!("创建授权数据目录失败：{}", parent.display()))?;
         }
-        let store = match fs::read(&path).await {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .with_context(|| format!("解析授权数据失败：{}", path.display()))?,
+        let (store, changed) = match fs::read(&path).await {
+            Ok(bytes) => {
+                let mut store: AuthStore = serde_json::from_slice(&bytes)
+                    .with_context(|| format!("解析授权数据失败：{}", path.display()))?;
+                // 管理员始终拥有永久授权
+                let mut changed = false;
+                for id in admin_ids {
+                    if store.users.get(id) != Some(&None) {
+                        store.users.insert(*id, None);
+                        changed = true;
+                    }
+                }
+                (store, changed)
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let mut store = AuthStore::default();
-                for id in initial_users {
+                // 管理员与白名单用户默认永久授权
+                for id in initial_users.iter().chain(admin_ids.iter()) {
                     store.users.insert(*id, None);
                 }
                 // 兼容原 ALLOWED_USERS 行为：配置了名单时默认开启白名单
                 store.whitelist_mode = !initial_users.is_empty();
-                store
+                (store, true)
             }
             Err(error) => {
                 return Err(error).with_context(|| format!("读取授权数据失败：{}", path.display()));
             }
         };
-        Ok(Self {
+        let control = Self {
             path,
             store: Arc::new(RwLock::new(store)),
-        })
+        };
+        if changed {
+            let snapshot = control.store.read().await.clone();
+            control.persist(&snapshot).await?;
+        }
+        Ok(control)
     }
 
-    /// 检查用户当前是否有权使用机器人（自动处理过期与白名单模式）
-    pub async fn is_allowed(&self, user_id: i64) -> bool {
+    /// 检查用户当前是否有权使用机器人（自动处理过期与白名单模式）。
+    /// is_admin 为 true 时始终放行，管理员不受白名单限制。
+    pub async fn is_allowed_with_admin(&self, user_id: i64, is_admin: bool) -> bool {
+        if is_admin {
+            return true;
+        }
         let store = self.store.read().await;
         if !store.whitelist_mode {
             return true;
@@ -123,6 +148,11 @@ impl AuthControl {
             Some(Some(expires_at)) => *expires_at > now_sec(),
             None => false,
         }
+    }
+
+    /// 检查用户当前是否有权使用机器人（自动处理过期与白名单模式）
+    pub async fn is_allowed(&self, user_id: i64) -> bool {
+        self.is_allowed_with_admin(user_id, false).await
     }
 
     /// 检查用户是否有明确的授权记录（不受白名单模式影响），用于身份区分
@@ -243,5 +273,27 @@ mod tests {
         assert_eq!(human_duration(3600), "1 小时");
         assert_eq!(human_duration(172800), "2 天");
         assert_eq!(human_duration(0), "已过期");
+    }
+
+    #[tokio::test]
+    async fn admin_bypasses_whitelist_and_defaults_to_permanent() {
+        let dir = std::env::temp_dir().join(format!("fsb-auth-test-{}", now_sec()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("auth.json");
+        let allowed: std::collections::HashSet<i64> = [2002].into_iter().collect();
+        let admins: std::collections::HashSet<i64> = [1001].into_iter().collect();
+        let control = super::AuthControl::open(path.clone(), &allowed, &admins)
+            .await
+            .unwrap();
+        // 管理员与白名单用户默认永久授权
+        assert_eq!(control.grant_label(1001).await.as_deref(), Some("永久授权"));
+        assert_eq!(control.grant_label(2002).await.as_deref(), Some("永久授权"));
+        // 白名单模式开启后管理员依然放行
+        assert!(control.whitelist_mode().await);
+        assert!(control.is_allowed_with_admin(1001, true).await);
+        assert!(control.is_allowed_with_admin(2002, false).await);
+        // 未授权普通用户被拒绝
+        assert!(!control.is_allowed_with_admin(3003, false).await);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

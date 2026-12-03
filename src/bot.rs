@@ -826,8 +826,9 @@ async fn process_message(
         }
     }
 
-    // 授权检查：白名单模式下仅允许已授权用户使用
-    if !state.auth.is_allowed(owner_id).await {
+    // 授权检查：管理员始终放行，其余用户在白名单模式下需已授权
+    let is_admin = state.config.admin_ids.contains(&owner_id);
+    if !state.auth.is_allowed_with_admin(owner_id, is_admin).await {
         return Ok(());
     }
     let settings = state.admin.snapshot().await;

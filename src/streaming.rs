@@ -210,12 +210,12 @@ async fn serve(
     let client = state.client.clone();
     let log_peer = state.log_peer.clone();
     let source_peer = PeerId::user(entry.source_chat_id).map(|peer| peer.to_ambient_ref());
-    let (read_peer, read_message_id) = match (source_peer, entry.source_message_id) {
+    let (mut read_peer, mut read_message_id) = match (source_peer, entry.source_message_id) {
         (Some(peer), message_id) if message_id > 0 => (peer, message_id),
         _ => {
             warn!(
                 token = %entry.token,
-                "索引中没有发送者源消息，回退到归档频道；若出现 CHANNEL_INVALID，请重新发送该文件"
+                "索引中没有发送者源消息，回退到归档频道；读取失败时将自动从发送者私聊重新定位"
             );
             (log_peer.clone(), entry.channel_message_id)
         }
@@ -227,6 +227,7 @@ async fn serve(
         let _permit = permit;
         let mut offset = start;
         let mut retries = 0usize;
+        let mut repaired = false;
         while offset <= end {
             let result = timeout(
                 stream_timeout,
@@ -235,6 +236,29 @@ async fn serve(
             let media = match result {
                 Ok(Ok(media)) => media,
                 Ok(Err(error)) => {
+                    let text = error.to_string();
+                    // 频道 access_hash 不可解析时，尝试从发送者私聊重新定位原消息
+                    if text.contains("CHANNEL_INVALID") && !repaired {
+                        repaired = true;
+                        if let Some(message_id) = repair_source_message(&client, &entry).await {
+                            let mut fixed = (*entry).clone();
+                            fixed.source_chat_id = fixed.owner_id;
+                            fixed.source_message_id = message_id;
+                            if let Err(error) = state.index.insert(fixed).await {
+                                warn!(%error, token = %entry.token, "回写源消息索引失败");
+                            }
+                            read_peer = PeerId::user(entry.owner_id)
+                                .map(|peer| peer.to_ambient_ref())
+                                .unwrap_or(read_peer);
+                            read_message_id = message_id;
+                            info!(
+                                token = %entry.token,
+                                source_message_id = message_id,
+                                "已在读取失败后从发送者私聊重新定位原文件消息"
+                            );
+                            continue;
+                        }
+                    }
                     if retries >= max_retries {
                         let reason = format!("获取归档媒体失败：{error}");
                         error!(token = %entry.token, message_id = read_message_id, %reason, "流式读取终止");

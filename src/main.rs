@@ -102,7 +102,12 @@ async fn main() -> Result<()> {
         },
     )
     .await?;
-    let auth = AuthControl::open(config.auth_settings_path.clone(), &config.allowed_users).await?;
+    let auth = AuthControl::open(
+        config.auth_settings_path.clone(),
+        &config.allowed_users,
+        &config.admin_ids,
+    )
+    .await?;
     let state = AppState {
         stream_gate: Arc::new(tokio::sync::Mutex::new(())),
         stream_active: Arc::new(AtomicUsize::new(0)),
