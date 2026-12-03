@@ -21,7 +21,7 @@
 
 | 平台 | 支持情况 | 说明 |
 |---|---|---|
-| Linux x86_64 | 官方二进制 / 云包 | glibc 2.36+（基于 Debian bookworm 构建） |
+| Linux x86_64 | 官方二进制 / 云包 | glibc 2.39+（二进制在 Ubuntu 24.04 构建；旧系统用云包镜像或本地编译） |
 | Linux arm64 | 官方二进制 / 云包 | 同上 |
 | macOS | 仅容器 | 没有 darwin 发行包；可用 Docker Desktop 或自行编译 |
 | Windows | 仅容器 | 没有原生 Windows 构建；使用 Docker Desktop（WSL2 后端） |

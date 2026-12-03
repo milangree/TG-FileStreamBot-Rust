@@ -127,7 +127,7 @@ sha256sum -c tg-filestreambot-$VERSION-linux-amd64.tar.gz.sha256
 tar -xzf tg-filestreambot-$VERSION-linux-amd64.tar.gz
 ```
 
-Linux 二进制适用于对应架构的 glibc 系统，并需要系统提供 SQLite 运行库；其它环境可使用 Docker 镜像。
+Linux 二进制在 Ubuntu 24.04 上构建，要求 glibc 2.39+，并需要系统提供 SQLite 运行库；Debian 12 / Ubuntu 22.04 等旧系统请使用 Docker 云包镜像，或在目标机本地编译。
 
 同一标签还会构建并推送 `linux/amd64` 与 `linux/arm64` 多架构云包到 GitHub Container Registry（GHCR），标签为版本号和 `latest`。云包页面：
 

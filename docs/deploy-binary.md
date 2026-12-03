@@ -11,7 +11,7 @@
 
 发布文件名使用 `linux-amd64` / `linux-arm64`。`unknown` 只是 Rust target 三元组中的 vendor 字段（表示不指定厂商），并非“系统未知”或“不受支持”；下载时以发行包标签为准。
 
-用 `uname -m` 确认。二进制基于 Debian bookworm 构建，要求 glibc 2.36+，并需要系统提供 SQLite 运行库。
+用 `uname -m` 确认。官方二进制在 Ubuntu 24.04 上构建，要求 glibc 2.39+（Ubuntu 24.04、Debian 13 等）；Debian 12 / Ubuntu 22.04 等旧系统请改用云包镜像，或在目标机本地编译。系统还需提供 SQLite 运行库。
 
 ## 下载并校验
 
