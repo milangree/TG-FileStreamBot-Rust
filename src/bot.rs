@@ -941,6 +941,7 @@ async fn process_message(
         owner_id,
         source_chat_id: message.chat.id,
         source_message_id: message.message_id,
+        file_id: file.file_id.clone(),
     };
     state.index.insert(entry).await?;
     // 下载链接只使用随机 hash，文件名由服务端 Content-Disposition 自动识别

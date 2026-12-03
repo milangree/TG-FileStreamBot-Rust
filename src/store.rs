@@ -23,6 +23,9 @@ pub struct FileEntry {
     /// 原始文件消息在发送者私聊中的消息 id。
     #[serde(default)]
     pub source_message_id: i32,
+    /// Bot API 文件标识；有值时优先用 Bot API 下载，避开 MTProto 频道 access_hash 问题。
+    #[serde(default)]
+    pub file_id: String,
 }
 
 #[derive(Clone)]

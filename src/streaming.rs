@@ -205,6 +205,21 @@ async fn serve(
         settings = latest;
         StreamPermit(state.stream_active.clone())
     };
+    // 优先使用 Bot API 下载：机器人 MTProto 会话无法解析频道 access_hash，
+    // 用 file_id 走 Bot API 可彻底避开 CHANNEL_INVALID。
+    if !entry.file_id.is_empty() {
+        match serve_via_bot_api(&state, &entry, start, end, partial).await {
+            Ok(body) => {
+                *response.body_mut() = body;
+                info!(token = %entry.token, start, end, partial, "已通过 Bot API 开始传输");
+                return response;
+            }
+            Err(error) => {
+                warn!(token = %entry.token, %error, "Bot API 下载失败，回退到 MTProto");
+            }
+        }
+    }
+
     info!(token = %entry.token, start, end, partial, "开始流式传输");
     let notify_state = state.clone();
     let client = state.client.clone();
@@ -466,6 +481,77 @@ fn content_disposition(kind: &str, filename: &str) -> String {
         .collect();
     let encoded = urlencoding::encode(filename);
     format!("{kind}; filename=\"{safe}\"; filename*=UTF-8''{encoded}")
+}
+
+/// 通过 Bot API 的 getFile + HTTP Range 拉取媒体，避开 MTProto 频道访问限制。
+async fn serve_via_bot_api(
+    state: &AppState,
+    entry: &FileEntry,
+    start: u64,
+    end: u64,
+    partial: bool,
+) -> anyhow::Result<Body> {
+    let api = format!(
+        "https://api.telegram.org/bot{}/getFile",
+        state.config.bot_token
+    );
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()?;
+    let response: serde_json::Value = client
+        .post(&api)
+        .json(&serde_json::json!({"file_id": entry.file_id}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    if !response
+        .get("ok")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        anyhow::bail!(
+            "getFile 失败：{}",
+            response
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("未知错误")
+        );
+    }
+    let file_path = response
+        .get("result")
+        .and_then(|r| r.get("file_path"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("getFile 响应缺少 file_path"))?
+        .to_owned();
+    let url = format!(
+        "https://api.telegram.org/file/bot{}/{}",
+        state.config.bot_token, file_path
+    );
+    let last = if partial {
+        format!("bytes={start}-{end}")
+    } else {
+        format!("bytes={start}-")
+    };
+    let upstream = client.get(&url).header("Range", last).send().await?;
+    if !upstream.status().is_success() && upstream.status() != reqwest::StatusCode::PARTIAL_CONTENT
+    {
+        anyhow::bail!("Bot API 文件下载返回状态 {}", upstream.status());
+    }
+    let chunks = async_stream::stream! {
+        let mut stream = upstream.bytes_stream();
+        while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
+            match chunk {
+                Ok(bytes) => yield Ok::<Bytes, io::Error>(bytes),
+                Err(error) => {
+                    yield Err(io::Error::other(error.to_string()));
+                    break;
+                }
+            }
+        }
+    };
+    Ok(Body::from_stream(chunks))
 }
 
 fn empty(status: StatusCode) -> Response<Body> {
