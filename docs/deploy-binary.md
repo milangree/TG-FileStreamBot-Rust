@@ -16,7 +16,7 @@
 ## 下载并校验
 
 ```sh
-VERSION=v0.0.10
+VERSION=v0.0.11
 TARGET=linux-amd64     # arm64 换成 linux-arm64
 BASE="https://github.com/milangree/TG-FileStreamBot-Rust/releases/download/$VERSION"
 curl -fLO "$BASE/tg-filestreambot-$VERSION-$TARGET.tar.gz"
