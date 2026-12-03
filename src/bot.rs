@@ -187,7 +187,7 @@ async fn process_callback(
                 file_type_keyboard(&settings),
             ),
             "authhelp" => (
-                "🔐 <b>用户授权管理</b>\n\n直接发送以下命令：\n• /auth &lt;用户ID&gt; [时长] — 授权，时长如 30m/2h/7d，不填为永久\n• /unauth &lt;用户ID&gt; — 取消授权\n• /authlist — 查看授权列表\n• /whitelist — 切换白名单模式\n\n白名单模式下仅授权用户可使用机器人。".to_owned(),
+                "🔐 <b>用户授权管理</b>\n\n直接发送以下命令：\n• <code>/auth &lt;用户ID&gt; [时长]</code> 授权，时长如 30m／2h／7d，不填为永久\n• <code>/unauth &lt;用户ID&gt;</code> 取消授权\n• <code>/authlist</code> 查看授权列表\n• <code>/whitelist</code> 切换白名单模式\n\n白名单模式下仅授权用户可使用机器人。".to_owned(),
                 admin_keyboard(&settings),
             ),
             "authlist" => {
@@ -263,20 +263,31 @@ async fn process_callback(
 }
 
 fn admin_menu_text(settings: &AdminSettings, whitelist_mode: bool) -> String {
-    let status = |enabled| if enabled { "开启" } else { "暂停" };
-    let type_status: Vec<String> = FILE_TYPE_KEYS
-        .iter()
-        .map(|key| {
-            let mark = if settings.type_enabled(key) {
-                "✅"
-            } else {
-                "❌"
-            };
-            format!("{}{}", mark, file_type_label(key))
+    let status = |enabled| if enabled { "开启" } else { "关闭" };
+    let auth_mode = if whitelist_mode {
+        "仅授权用户可用"
+    } else {
+        "所有用户可用"
+    };
+    let type_lines: Vec<String> = FILE_TYPE_KEYS
+        .chunks(4)
+        .map(|chunk| {
+            chunk
+                .iter()
+                .map(|key| {
+                    let mark = if settings.type_enabled(key) {
+                        "✅"
+                    } else {
+                        "❌"
+                    };
+                    format!("{}{}", mark, file_type_label(key))
+                })
+                .collect::<Vec<_>>()
+                .join("  ")
         })
         .collect();
     format!(
-        "⚙️ <b>机器人管理面板</b>\n\n服务：{}\n文件接收：{}\n在线播放：{}\n文件下载：{}\n最大并发：{}\n读取超时：{} 秒\n重试次数：{}\n授权模式：{}\n\n接收类型：{}\n\n点击按钮即时保存设置。授权请用 /auth、/unauth、/authlist、/whitelist 命令。",
+        "⚙️ <b>机器人管理面板</b>\n\n服务：{}\n文件接收：{}\n在线播放：{}\n文件下载：{}\n最大并发：{}\n读取超时：{} 秒\n重试次数：{}\n授权模式：{}\n\n接收类型：\n{}\n\n点击下方按钮调整设置。用户授权命令：<code>/auth</code> 授权 · <code>/unauth</code> 取消 · <code>/authlist</code> 列表 · <code>/whitelist</code> 白名单。",
         status(!settings.paused),
         status(settings.accepting_uploads),
         status(settings.stream_enabled),
@@ -284,8 +295,8 @@ fn admin_menu_text(settings: &AdminSettings, whitelist_mode: bool) -> String {
         settings.stream_concurrency,
         settings.stream_timeout_sec,
         settings.stream_max_retries,
-        status(whitelist_mode),
-        type_status.join(" "),
+        auth_mode,
+        type_lines.join("\n"),
     )
 }
 
@@ -295,17 +306,18 @@ fn admin_keyboard(settings: &AdminSettings) -> serde_json::Value {
             "text": text, "callback_data": format!("admin:{action}"),
         })
     };
+    let flag = |enabled: bool| if enabled { "●" } else { "○" };
     serde_json::json!({"inline_keyboard": [
-        [button(format!("{}服务", if settings.paused { "▶ 启动" } else { "⏸ 暂停" }), "pause")],
-        [button(format!("{}接收", if settings.accepting_uploads { "⏸ 暂停" } else { "📥 开启" }), "uploads")],
-        [button(format!("{}播放", if settings.stream_enabled { "⏸ 关闭" } else { "▶ 开启" }), "stream"),
-         button(format!("{}下载", if settings.download_enabled { "⏸ 关闭" } else { "⬇ 开启" }), "download")],
-        [button("并发 −".into(), "concurrency:-"), button(format!("并发 {}", settings.stream_concurrency), "noop"), button("并发 +".into(), "concurrency:+")],
-        [button("超时 −".into(), "timeout:-"), button(format!("超时 {} 秒", settings.stream_timeout_sec), "noop"), button("超时 +".into(), "timeout:+")],
-        [button("重试 −".into(), "retry:-"), button(format!("重试 {} 次", settings.stream_max_retries), "noop"), button("重试 +".into(), "retry:+")],
-        [button("🧠 按设备自动调优".into(), "tune"), button("↩ 恢复默认".into(), "reset")],
-        [button("授权 👤".into(), "authhelp"), button("用户列表 📋".into(), "authlist")],
-        [button("接收类型 🗂".into(), "types")],
+        [button(format!("{} 服务 {}", flag(!settings.paused), if settings.paused { "启动" } else { "暂停" }), "pause")],
+        [button(format!("{} 文件接收 {}", flag(settings.accepting_uploads), if settings.accepting_uploads { "暂停" } else { "开启" }), "uploads")],
+        [button(format!("{} 播放 {}", flag(settings.stream_enabled), if settings.stream_enabled { "关闭" } else { "开启" }), "stream"),
+         button(format!("{} 下载 {}", flag(settings.download_enabled), if settings.download_enabled { "关闭" } else { "开启" }), "download")],
+        [button("－".into(), "concurrency:-"), button(format!("并发 {}", settings.stream_concurrency), "noop"), button("＋".into(), "concurrency:+")],
+        [button("－".into(), "timeout:-"), button(format!("超时 {}s", settings.stream_timeout_sec), "noop"), button("＋".into(), "timeout:+")],
+        [button("－".into(), "retry:-"), button(format!("重试 {}", settings.stream_max_retries), "noop"), button("＋".into(), "retry:+")],
+        [button("自动调优".into(), "tune"), button("恢复默认".into(), "reset")],
+        [button("用户授权".into(), "authhelp"), button("授权列表".into(), "authlist")],
+        [button("接收类型开关".into(), "types")],
     ]})
 }
 
