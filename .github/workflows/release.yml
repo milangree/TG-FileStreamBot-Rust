@@ -96,6 +96,7 @@ jobs:
               echo
               git log --no-merges --pretty=format:'- %s（%h）' "${previous}..${TAG}"
               echo
+              echo
             else
               echo '首个发布版本。'
               echo
