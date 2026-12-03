@@ -1,7 +1,40 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::{path::PathBuf, sync::Arc};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 use tokio::{fs, sync::RwLock};
+
+/// 可单独开关的文件类型。新增类型时只需在这里加一项并更新默认映射。
+pub const FILE_TYPE_KEYS: [&str; 8] = [
+    "document",
+    "video",
+    "audio",
+    "archive",
+    "image",
+    "animation",
+    "voice",
+    "sticker",
+];
+
+pub fn file_type_label(key: &str) -> &'static str {
+    match key {
+        "document" => "文档",
+        "video" => "视频",
+        "audio" => "音频",
+        "archive" => "压缩包",
+        "image" => "图片",
+        "animation" => "动画",
+        "voice" => "语音",
+        "sticker" => "贴纸",
+        _ => "未知",
+    }
+}
+
+pub fn default_file_types() -> BTreeMap<String, bool> {
+    FILE_TYPE_KEYS
+        .iter()
+        .map(|key| ((*key).to_owned(), true))
+        .collect()
+}
 
 #[derive(Clone)]
 pub struct AdminControl {
@@ -19,6 +52,16 @@ pub struct AdminSettings {
     pub stream_concurrency: usize,
     pub stream_timeout_sec: u64,
     pub stream_max_retries: usize,
+    /// 各文件类型是否允许接收生成任务；缺省全部开启
+    #[serde(default = "default_file_types")]
+    pub file_types: BTreeMap<String, bool>,
+}
+
+impl AdminSettings {
+    /// 判断某个文件类型键当前是否允许接收。未知键默认允许。
+    pub fn type_enabled(&self, key: &str) -> bool {
+        self.file_types.get(key).copied().unwrap_or(true)
+    }
 }
 
 impl Default for AdminSettings {
@@ -31,6 +74,7 @@ impl Default for AdminSettings {
             stream_concurrency: 4,
             stream_timeout_sec: 30,
             stream_max_retries: 3,
+            file_types: default_file_types(),
         }
     }
 }
@@ -64,6 +108,7 @@ pub async fn auto_tuned_settings() -> AdminSettings {
         stream_concurrency: parallelism.saturating_mul(2).clamp(1, 32).min(memory_cap),
         stream_timeout_sec: 30,
         stream_max_retries: 3,
+        file_types: default_file_types(),
     }
 }
 
@@ -111,9 +156,24 @@ impl AdminControl {
             "timeout:-" => {
                 next.stream_timeout_sec = next.stream_timeout_sec.saturating_sub(5).max(5)
             }
-            "tune" => next = auto_tuned_settings().await,
+            "tune" => {
+                let file_types = next.file_types.clone();
+                next = auto_tuned_settings().await;
+                next.file_types = file_types;
+            }
             "reset" => next = AdminSettings::default(),
-            _ => bail!("未知的管理员设置操作"),
+            _ => {
+                // 文件类型开关：形如 type:document / type:image
+                if let Some(key) = action.strip_prefix("type:") {
+                    if !FILE_TYPE_KEYS.contains(&key) {
+                        bail!("未知的文件类型：{key}");
+                    }
+                    let entry = next.file_types.entry(key.to_owned()).or_insert(true);
+                    *entry = !*entry;
+                } else {
+                    bail!("未知的管理员设置操作");
+                }
+            }
         }
         let bytes = serde_json::to_vec_pretty(&next)?;
         let temporary = self.path.with_extension("json.tmp");

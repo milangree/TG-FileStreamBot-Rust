@@ -66,6 +66,7 @@ services:
       SESSION_FILE: /data/bot.session
       INDEX_FILE: /data/files.json
       ADMIN_SETTINGS_FILE: /data/admin-settings.json
+      AUTH_SETTINGS_FILE: /data/auth.json
     ports:
       - "\${HOST_PORT:-8080}:8080"
     volumes:

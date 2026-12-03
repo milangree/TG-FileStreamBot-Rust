@@ -1,4 +1,5 @@
 mod admin;
+mod auth;
 mod bot;
 mod config;
 mod store;
@@ -6,6 +7,7 @@ mod streaming;
 
 use admin::{AdminControl, AdminSettings};
 use anyhow::{Context, Result};
+use auth::AuthControl;
 use config::Config;
 use grammers_client::Client;
 use grammers_mtsender::SenderPool;
@@ -24,6 +26,7 @@ pub struct AppState {
     pub log_peer: PeerRef,
     pub index: FileIndex,
     pub admin: AdminControl,
+    pub auth: AuthControl,
     pub stream_gate: Arc<tokio::sync::Mutex<()>>,
     pub stream_active: Arc<AtomicUsize>,
 }
@@ -85,6 +88,7 @@ async fn main() -> Result<()> {
         },
     )
     .await?;
+    let auth = AuthControl::open(config.auth_settings_path.clone(), &config.allowed_users).await?;
     let state = AppState {
         stream_gate: Arc::new(tokio::sync::Mutex::new(())),
         stream_active: Arc::new(AtomicUsize::new(0)),
@@ -93,6 +97,7 @@ async fn main() -> Result<()> {
         log_peer,
         index,
         admin,
+        auth,
     };
 
     let bot_state = state.clone();

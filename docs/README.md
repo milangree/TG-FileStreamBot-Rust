@@ -88,6 +88,7 @@
 | `bot.session` | `SESSION_FILE` | MTProto 登录会话（SQLite），丢失后需重新登录 |
 | `files.json` | `INDEX_FILE` | 链接令牌 → 归档频道消息 ID 与发送者源消息 ID 的索引 |
 | `admin-settings.json` | `ADMIN_SETTINGS_FILE` | 管理面板持久化设置 |
+| `auth.json` | `AUTH_SETTINGS_FILE` | 用户授权数据与白名单模式 |
 
 容器部署时这些路径必须落在持久卷上，否则容器重建后旧链接全部 404。
 

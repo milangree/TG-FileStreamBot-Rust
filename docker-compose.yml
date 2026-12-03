@@ -17,6 +17,7 @@ services:
       SESSION_FILE: /app/data/bot.session
       INDEX_FILE: /app/data/files.json
       ADMIN_SETTINGS_FILE: /app/data/admin-settings.json
+      AUTH_SETTINGS_FILE: /app/data/auth.json
 
 volumes:
   tg-filestreambot-data:

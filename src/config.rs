@@ -13,6 +13,7 @@ pub struct Config {
     pub session_path: PathBuf,
     pub index_path: PathBuf,
     pub admin_settings_path: PathBuf,
+    pub auth_settings_path: PathBuf,
     pub allowed_users: HashSet<i64>,
     pub admin_ids: HashSet<i64>,
     pub stream_concurrency: usize,
@@ -49,6 +50,7 @@ impl Config {
         let index_path = PathBuf::from(value("INDEX_FILE", "data/files.json"));
         let admin_settings_path =
             PathBuf::from(value("ADMIN_SETTINGS_FILE", "data/admin-settings.json"));
+        let auth_settings_path = PathBuf::from(value("AUTH_SETTINGS_FILE", "data/auth.json"));
         let allowed_users = parse_ids("ALLOWED_USERS")?;
         let admin_ids = parse_ids("ADMIN_IDS")?;
         let stream_concurrency = value("STREAM_CONCURRENCY", "4")
@@ -73,6 +75,7 @@ impl Config {
             session_path,
             index_path,
             admin_settings_path,
+            auth_settings_path,
             allowed_users,
             admin_ids,
             stream_concurrency,

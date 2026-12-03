@@ -33,8 +33,8 @@ docker compose logs -f
 ### 行为说明
 
 - 容器内固定监听 `8080`，宿主机端口为 `${HOST_PORT:-8080}`。
-- 会话、索引、管理设置写入命名卷 `tg-filestreambot-data`（挂载到 `/app/data`）。
-- `HOST`、`PORT`、`SESSION_FILE`、`INDEX_FILE`、`ADMIN_SETTINGS_FILE` 已固定为容器内取值；修改宿主机端口请用 `HOST_PORT`。
+- 会话、索引、管理设置、用户授权数据写入命名卷 `tg-filestreambot-data`（挂载到 `/app/data`）。
+- `HOST`、`PORT`、`SESSION_FILE`、`INDEX_FILE`、`ADMIN_SETTINGS_FILE`、`AUTH_SETTINGS_FILE` 已固定为容器内取值；修改宿主机端口请用 `HOST_PORT`。
 - 若宿主机 8080 已被占用，只需换映射端口，容器内仍保持 8080：`HOST_PORT=8081 docker compose up -d`。
 - 重启策略 `unless-stopped`，健康检查地址 `http://127.0.0.1:8080/health`。
 
@@ -53,9 +53,9 @@ echo "$GITHUB_TOKEN" | docker login ghcr.io -u <用户名> --password-stdin
 | 标签 | 含义 |
 |---|---|
 | `latest` | 最近一次标签发布 |
-| `v0.0.2` 等版本号 | 固定版本，生产环境建议锁定 |
+| `v0.0.3` 等版本号 | 固定版本，生产环境建议锁定 |
 
-锁定版本时，把 `docker-compose.yml` 中 `image:` 的值改为 `ghcr.io/milangree/tg-filestreambot-rust:v0.0.2` 即可。
+锁定版本时，把 `docker-compose.yml` 中 `image:` 的值改为 `ghcr.io/milangree/tg-filestreambot-rust:v0.0.3` 即可。
 
 ### 常用命令
 
@@ -104,9 +104,10 @@ docker run -d --name tg-filestreambot \
   -e SESSION_FILE=/app/data/bot.session \
   -e INDEX_FILE=/app/data/files.json \
   -e ADMIN_SETTINGS_FILE=/app/data/admin-settings.json \
+  -e AUTH_SETTINGS_FILE=/app/data/auth.json \
   -p 8080:8080 \
   -v tg-filestreambot-data:/app/data \
-  ghcr.io/milangree/tg-filestreambot-rust:v0.0.2
+  ghcr.io/milangree/tg-filestreambot-rust:v0.0.3
 ```
 
 ### 绑定目录
@@ -120,9 +121,10 @@ docker run -d --name tg-filestreambot \
   -e SESSION_FILE=/app/data/bot.session \
   -e INDEX_FILE=/app/data/files.json \
   -e ADMIN_SETTINGS_FILE=/app/data/admin-settings.json \
+  -e AUTH_SETTINGS_FILE=/app/data/auth.json \
   -p 8080:8080 \
   -v "$PWD/data:/app/data" \
-  ghcr.io/milangree/tg-filestreambot-rust:v0.0.2
+  ghcr.io/milangree/tg-filestreambot-rust:v0.0.3
 ```
 
 ### 运维命令

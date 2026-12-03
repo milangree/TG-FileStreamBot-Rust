@@ -1,6 +1,7 @@
 use crate::{
     AppState,
     admin::AdminSettings,
+    admin::{FILE_TYPE_KEYS, file_type_label},
     config::Config,
     store::{FileEntry, make_hash},
 };
@@ -177,6 +178,46 @@ async fn process_callback(
         answer_callback(http, state, &callback.id, "这是当前参数值", false).await?;
         return Ok(());
     }
+    // 授权与文件类型子菜单：不写入 AdminSettings，直接刷新面板
+    if matches!(action, "authhelp" | "authlist" | "authback" | "types") {
+        let settings = state.admin.snapshot().await;
+        let (text, markup) = match action {
+            "types" => (
+                "🗂 <b>接收文件类型开关</b>\n\n点击按钮开启/关闭对应类型，关闭后该类型文件不再生成任务。".to_owned(),
+                file_type_keyboard(&settings),
+            ),
+            "authhelp" => (
+                "🔐 <b>用户授权管理</b>\n\n直接发送以下命令：\n• /auth &lt;用户ID&gt; [时长] — 授权，时长如 30m/2h/7d，不填为永久\n• /unauth &lt;用户ID&gt; — 取消授权\n• /authlist — 查看授权列表\n• /whitelist — 切换白名单模式\n\n白名单模式下仅授权用户可使用机器人。".to_owned(),
+                admin_keyboard(&settings),
+            ),
+            "authlist" => {
+                let grants = state.auth.list().await;
+                let mode = if state.auth.whitelist_mode().await {
+                    "白名单模式"
+                } else {
+                    "开放模式"
+                };
+                let mut lines = vec![format!("📋 <b>授权列表</b>｜{mode}｜共 {} 人", grants.len())];
+                for (id, grant) in grants {
+                    lines.push(format!("• {id} - {}", grant.label()));
+                }
+                (lines.join("\n"), admin_keyboard(&settings))
+            }
+            _ => (admin_menu_text(&settings, state.auth.whitelist_mode().await), admin_keyboard(&settings)),
+        };
+        answer_callback(http, state, &callback.id, "已刷新", false).await?;
+        if let Some(message) = callback.message {
+            let payload = serde_json::json!({
+                "chat_id": message.chat.id,
+                "message_id": message.message_id,
+                "text": text,
+                "parse_mode": "HTML",
+                "reply_markup": markup,
+            });
+            bot_api_call::<SentMessage>(http, &state.config, "editMessageText", &payload).await?;
+        }
+        return Ok(());
+    }
     let result = {
         let _stream_gate = state.stream_gate.lock().await;
         state.admin.update(action).await
@@ -197,22 +238,45 @@ async fn process_callback(
     };
     answer_callback(http, state, &callback.id, "设置已保存", false).await?;
     if let Some(message) = callback.message {
+        // 文件类型切换后停留在类型子菜单，方便连续开关
+        let (text, markup) = if action.starts_with("type:") {
+            (
+                "🗂 <b>接收文件类型开关</b>\n\n点击按钮开启/关闭对应类型，关闭后该类型文件不再生成任务。".to_owned(),
+                file_type_keyboard(&settings),
+            )
+        } else {
+            (
+                admin_menu_text(&settings, state.auth.whitelist_mode().await),
+                admin_keyboard(&settings),
+            )
+        };
         let payload = serde_json::json!({
             "chat_id": message.chat.id,
             "message_id": message.message_id,
-            "text": admin_menu_text(&settings),
+            "text": text,
             "parse_mode": "HTML",
-            "reply_markup": admin_keyboard(&settings),
+            "reply_markup": markup,
         });
         bot_api_call::<SentMessage>(http, &state.config, "editMessageText", &payload).await?;
     }
     Ok(())
 }
 
-fn admin_menu_text(settings: &AdminSettings) -> String {
+fn admin_menu_text(settings: &AdminSettings, whitelist_mode: bool) -> String {
     let status = |enabled| if enabled { "开启" } else { "暂停" };
+    let type_status: Vec<String> = FILE_TYPE_KEYS
+        .iter()
+        .map(|key| {
+            let mark = if settings.type_enabled(key) {
+                "✅"
+            } else {
+                "❌"
+            };
+            format!("{}{}", mark, file_type_label(key))
+        })
+        .collect();
     format!(
-        "⚙️ <b>机器人管理面板</b>\n\n服务：{}\n文件接收：{}\n在线播放：{}\n文件下载：{}\n最大并发：{}\n读取超时：{} 秒\n重试次数：{}\n\n点击按钮即时保存设置。",
+        "⚙️ <b>机器人管理面板</b>\n\n服务：{}\n文件接收：{}\n在线播放：{}\n文件下载：{}\n最大并发：{}\n读取超时：{} 秒\n重试次数：{}\n授权模式：{}\n\n接收类型：{}\n\n点击按钮即时保存设置。授权请用 /auth、/unauth、/authlist、/whitelist 命令。",
         status(!settings.paused),
         status(settings.accepting_uploads),
         status(settings.stream_enabled),
@@ -220,6 +284,8 @@ fn admin_menu_text(settings: &AdminSettings) -> String {
         settings.stream_concurrency,
         settings.stream_timeout_sec,
         settings.stream_max_retries,
+        status(whitelist_mode),
+        type_status.join(" "),
     )
 }
 
@@ -238,13 +304,51 @@ fn admin_keyboard(settings: &AdminSettings) -> serde_json::Value {
         [button("超时 −".into(), "timeout:-"), button(format!("超时 {} 秒", settings.stream_timeout_sec), "noop"), button("超时 +".into(), "timeout:+")],
         [button("重试 −".into(), "retry:-"), button(format!("重试 {} 次", settings.stream_max_retries), "noop"), button("重试 +".into(), "retry:+")],
         [button("🧠 按设备自动调优".into(), "tune"), button("↩ 恢复默认".into(), "reset")],
+        [button("授权 👤".into(), "authhelp"), button("用户列表 📋".into(), "authlist")],
+        [button("接收类型 🗂".into(), "types")],
     ]})
+}
+
+/// 生成文件类型开关按钮，每种类型一个切换按钮。
+fn file_type_keyboard(settings: &AdminSettings) -> serde_json::Value {
+    let button = |text: String, action: &str| {
+        serde_json::json!({
+            "text": text, "callback_data": format!("admin:{action}"),
+        })
+    };
+    let mut rows: Vec<serde_json::Value> = FILE_TYPE_KEYS
+        .chunks(2)
+        .map(|chunk| {
+            serde_json::json!(
+                chunk
+                    .iter()
+                    .map(|key| {
+                        let mark = if settings.type_enabled(key) {
+                            "✅"
+                        } else {
+                            "❌"
+                        };
+                        button(
+                            format!("{mark}{}", file_type_label(key)),
+                            &format!("type:{key}"),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            )
+        })
+        .collect();
+    rows.push(serde_json::json!([button(
+        "⬅️ 返回主菜单".into(),
+        "authback"
+    )]));
+    serde_json::json!({"inline_keyboard": rows})
 }
 
 async fn send_admin_menu(http: &HttpClient, state: &AppState, chat_id: i64) -> Result<()> {
     let settings = state.admin.snapshot().await;
+    let whitelist_mode = state.auth.whitelist_mode().await;
     let payload = serde_json::json!({
-        "chat_id": chat_id, "text": admin_menu_text(&settings), "parse_mode": "HTML",
+        "chat_id": chat_id, "text": admin_menu_text(&settings, whitelist_mode), "parse_mode": "HTML",
         "reply_markup": admin_keyboard(&settings), "disable_web_page_preview": true,
     });
     bot_api_call::<SentMessage>(http, &state.config, "sendMessage", &payload).await?;
@@ -265,6 +369,114 @@ async fn answer_callback(
     Ok(())
 }
 
+/// 处理管理员的文本命令。返回 true 表示命令已被消费。
+async fn handle_admin_command(
+    http: &HttpClient,
+    state: &AppState,
+    chat_id: i64,
+    text: &str,
+) -> Result<bool> {
+    let mut parts = text.split_whitespace();
+    let command = parts
+        .next()
+        .unwrap_or_default()
+        .split('@')
+        .next()
+        .unwrap_or_default();
+    match command {
+        "/auth" | "/allow" => {
+            let Some(arg) = parts.next() else {
+                send_text(
+                    http,
+                    &state.config,
+                    chat_id,
+                    "用法：/auth <用户ID> [时长]\n时长示例：30m、2h、7d；不填则永久授权。",
+                )
+                .await?;
+                return Ok(true);
+            };
+            let Ok(user_id) = arg.parse::<i64>() else {
+                send_text(http, &state.config, chat_id, "用户 ID 必须是数字。").await?;
+                return Ok(true);
+            };
+            let duration = parts.next().and_then(parse_duration);
+            let grant = state.auth.authorize(user_id, duration).await?;
+            send_text(
+                http,
+                &state.config,
+                chat_id,
+                &format!("已授权用户 {user_id}：{}", grant.label()),
+            )
+            .await?;
+            Ok(true)
+        }
+        "/unauth" | "/revoke" | "/deny" => {
+            let Some(arg) = parts.next() else {
+                send_text(http, &state.config, chat_id, "用法：/unauth <用户ID>").await?;
+                return Ok(true);
+            };
+            let Ok(user_id) = arg.parse::<i64>() else {
+                send_text(http, &state.config, chat_id, "用户 ID 必须是数字。").await?;
+                return Ok(true);
+            };
+            let removed = state.auth.revoke(user_id).await?;
+            send_text(
+                http,
+                &state.config,
+                chat_id,
+                &format!(
+                    "已取消用户 {user_id} 的授权{}。",
+                    if removed { "" } else { "（原本未授权）" }
+                ),
+            )
+            .await?;
+            Ok(true)
+        }
+        "/authlist" | "/users" => {
+            let grants = state.auth.list().await;
+            let mode = if state.auth.whitelist_mode().await {
+                "白名单模式（仅授权用户可用）"
+            } else {
+                "开放模式（所有用户可用，授权仅记录）"
+            };
+            let mut lines = vec![format!("授权列表｜{mode}｜共 {} 人", grants.len())];
+            for (id, grant) in grants {
+                lines.push(format!("• {id} - {}", grant.label()));
+            }
+            send_text(http, &state.config, chat_id, &lines.join("\n")).await?;
+            Ok(true)
+        }
+        "/whitelist" => {
+            let enabled = state.auth.toggle_whitelist().await?;
+            send_text(
+                http,
+                &state.config,
+                chat_id,
+                if enabled {
+                    "已开启白名单模式：仅已授权用户可使用机器人。"
+                } else {
+                    "已关闭白名单模式：所有用户均可使用机器人。"
+                },
+            )
+            .await?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// 解析时长：30m / 2h / 7d / 12（纯数字按分钟）
+fn parse_duration(value: &str) -> Option<i64> {
+    let value = value.trim().to_ascii_lowercase();
+    let (num, unit) = match value.chars().last()? {
+        'm' => (&value[..value.len() - 1], 60i64),
+        'h' => (&value[..value.len() - 1], 3600i64),
+        'd' => (&value[..value.len() - 1], 86400i64),
+        _ => (value.as_str(), 60i64),
+    };
+    num.parse::<i64>().ok().map(|n| n * unit).filter(|s| *s > 0)
+}
+
 async fn process_message(
     http: &HttpClient,
     state: &AppState,
@@ -278,25 +490,31 @@ async fn process_message(
         .as_ref()
         .map(|u| u.id)
         .unwrap_or(message.chat.id);
-    if message
-        .text
-        .as_deref()
-        .is_some_and(|text| text == "/admin" || text.starts_with("/admin "))
-    {
-        if state.config.admin_ids.contains(&owner_id) {
-            send_admin_menu(http, state, message.chat.id).await?;
-        } else {
-            send_text(
-                http,
-                &state.config,
-                message.chat.id,
-                "该命令仅限管理员使用。请先配置 ADMIN_IDS。",
-            )
-            .await?;
+    let is_admin = state.config.admin_ids.contains(&owner_id);
+    if let Some(text) = message.text.as_deref() {
+        if text == "/admin" || text.starts_with("/admin ") {
+            if is_admin {
+                send_admin_menu(http, state, message.chat.id).await?;
+            } else {
+                send_text(
+                    http,
+                    &state.config,
+                    message.chat.id,
+                    "该命令仅限管理员使用。请先配置 ADMIN_IDS。",
+                )
+                .await?;
+            }
+            return Ok(());
         }
-        return Ok(());
+        // 管理员授权命令
+        if is_admin && text.starts_with('/') {
+            if handle_admin_command(http, state, message.chat.id, text).await? {
+                return Ok(());
+            }
+        }
     }
-    if !state.config.allowed_users.is_empty() && !state.config.allowed_users.contains(&owner_id) {
+    // 授权检查：白名单模式下仅允许已授权用户使用
+    if !state.auth.is_allowed(owner_id).await {
         return Ok(());
     }
     let settings = state.admin.snapshot().await;
@@ -310,6 +528,22 @@ async fn process_message(
             )
             .await?;
         }
+        return Ok(());
+    }
+    // 文件类型开关：被关闭的类型不生成任务
+    if let Some(type_key) = file_type_of(message)
+        && !settings.type_enabled(type_key)
+    {
+        send_text(
+            http,
+            &state.config,
+            message.chat.id,
+            &format!(
+                "「{}」类型的接收已关闭，请联系管理员开启。",
+                file_type_label(type_key)
+            ),
+        )
+        .await?;
         return Ok(());
     }
     let Some(file) = extract_file(message) else {
@@ -410,6 +644,55 @@ async fn process_message(
     send_html_with_keyboard(http, &state.config, message.chat.id, &reply, keyboard).await?;
     info!(message_id = message.message_id, archived_id = archived.message_id, %token, %file_name, file_size, "Telegram 文件已归档");
     Ok(())
+}
+
+/// 判定消息所属的文件类型键，用于按类型开关接收。
+fn file_type_of(message: &IncomingMessage) -> Option<&'static str> {
+    if message.document.is_some() {
+        // 文档里再细分压缩包：按文件扩展名或 MIME 判断
+        let candidate = message
+            .document
+            .as_ref()
+            .and_then(|f| f.file_name.as_deref())
+            .unwrap_or_default();
+        let mime = message
+            .document
+            .as_ref()
+            .and_then(|f| f.mime_type.as_deref())
+            .unwrap_or_default();
+        let archive_ext = [
+            ".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".iso", ".cab", ".tgz",
+        ];
+        let is_archive = archive_ext
+            .iter()
+            .any(|ext| candidate.to_ascii_lowercase().ends_with(ext))
+            || mime.contains("zip")
+            || mime.contains("rar")
+            || mime.contains("7z")
+            || mime.contains("tar")
+            || mime.contains("gzip")
+            || mime.contains("compressed");
+        return Some(if is_archive { "archive" } else { "document" });
+    }
+    if message.video.is_some() {
+        return Some("video");
+    }
+    if message.audio.is_some() {
+        return Some("audio");
+    }
+    if message.animation.is_some() {
+        return Some("animation");
+    }
+    if message.sticker.is_some() {
+        return Some("sticker");
+    }
+    if message.video_note.is_some() || message.voice.is_some() {
+        return Some("voice");
+    }
+    if message.photo.is_some() {
+        return Some("image");
+    }
+    None
 }
 
 fn extract_file(message: &IncomingMessage) -> Option<TgFile> {

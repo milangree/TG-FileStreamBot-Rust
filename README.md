@@ -4,7 +4,7 @@
 
 ## 功能
 
-- 通过 Bot API 长轮询接收文件，可配置 Telegram 用户白名单。
+- 通过 Bot API 长轮询接收文件，支持管理员在机器人内动态增删授权用户、设置授权时长，以及按文件类型（图片、视频、文档、压缩包、音频等）开关接收任务。
 - 使用 Grammers 的 MTProto 会话分块读取媒体：优先读取发送者私聊中的原始消息，归档频道作为备份，避开机器人无法解析频道 `access_hash` 导致的 `CHANNEL_INVALID`。
 - 支持文档、照片、视频、音频、动画、贴纸、语音和圆形视频。
 - 回复使用 Telegram 原生内联按钮提供「▶️ 在线播放」「⬇️ 下载」，同时以等宽代码块给出可复制链接，文件大小按 B/KB/MB/GB 显示。
@@ -69,7 +69,8 @@ HTTP 服务监听 `HOST:PORT`。机器人回复中使用 `PUBLIC_URL` 作为公�
 | `INDEX_FILE` | 否 | `data/files.json` | 持久化链接索引文件 |
 | `ADMIN_IDS` | 否 | 空 | 管理员 Telegram 用户 ID，多个以逗号分隔；留空时禁用 `/admin` 管理面板 |
 | `ADMIN_SETTINGS_FILE` | 否 | `data/admin-settings.json` | 管理面板设置持久化文件 |
-| `ALLOWED_USERS` | 否 | 空 | 以逗号分隔的 Telegram 用户 ID；留空时允许所有用户 |
+| `AUTH_SETTINGS_FILE` | 否 | `data/auth.json` | 用户授权数据持久化文件 |
+| `ALLOWED_USERS` | 否 | 空 | 以逗号分隔的 Telegram 用户 ID；首次启动用于初始化授权数据，之后请通过机器人命令动态管理 |
 | `STREAM_CONCURRENCY` | 否 | `4` | 同时进行的最大流响应数 |
 | `STREAM_TIMEOUT_SEC` | 否 | `30` | Telegram 每次读取的超时时间 |
 | `STREAM_MAX_RETRIES` | 否 | `3` | Telegram 媒体读取失败后的重试次数 |
@@ -90,7 +91,20 @@ docker compose up -d
 
 ## 管理员按钮面板
 
-在 `fsb.env` 的 `ADMIN_IDS` 填入管理员 Telegram 数字用户 ID（多个 ID 用逗号分隔），重启后管理员私聊发送 `/admin` 即可打开按钮面板。面板支持暂停服务或文件接收、切换在线播放和下载、调整最大并发/超时/重试次数、按设备自动调优及恢复默认。设置保存在 `ADMIN_SETTINGS_FILE`，`ADMIN_IDS` 留空时管理功能关闭。
+在 `fsb.env` 的 `ADMIN_IDS` 填入管理员 Telegram 数字用户 ID（多个 ID 用逗号分隔），重启后管理员私聊发送 `/admin` 即可打开按钮面板。面板支持暂停服务或文件接收、切换在线播放和下载、调整最大并发/超时/重试次数、按设备自动调优及恢复默认；点击「接收类型 🗂」可逐项开关图片、视频、文档、压缩包等文件类型的接收。设置保存在 `ADMIN_SETTINGS_FILE`，`ADMIN_IDS` 留空时管理功能关闭。
+
+**用户授权**（管理员私聊直接发送命令，无需重启）：
+
+| 命令 | 作用 |
+|---|---|
+| `/auth <用户ID> [时长]` | 授权用户；时长写法如 `30m`、`2h`、`7d`，不填为永久授权 |
+| `/unauth <用户ID>` | 取消该用户授权 |
+| `/authlist` | 查看当前授权列表及剩余时长 |
+| `/whitelist` | 切换白名单模式：开启后仅已授权用户可使用机器人，关闭则所有人可用 |
+
+授权数据保存在 `AUTH_SETTINGS_FILE`。首次启动时，`ALLOWED_USERS` 中列出的用户会被写入授权数据并自动开启白名单模式；之后即以文件中的动态数据为准，修改 `ALLOWED_USERS` 不再影响运行状态。过期授权在 `/authlist` 中不再显示，也自动失效。
+
+**文件类型开关**：点击 `/admin` 面板中的「接收类型 🗂」，可单独开启或关闭文档、视频、音频、压缩包、图片、动画、语音、贴纸八类文件。被关闭的类型发送消息时机器人会提示该类型已关闭且不生成链接。
 
 ## 选项式安装与运维
 
@@ -114,7 +128,7 @@ sudo ./install.sh
 
 ## GitHub 自动构建与发布
 
-工作流位于 `.github/workflows/`：`main` 或 `master` 上涉及 Cargo 配置、`src/`、Docker 部署、环境模板、安装脚本或工作流本身的推送，以及 Pull Request，会自动检查 Rust 格式、运行测试并编译发布版本。仅修改 README 与 `docs/` 不会触发 CI。推送形如 `v0.0.2` 的版本标签后，会自动创建 GitHub Release，并构建以下 Linux GNU 二进制包：
+工作流位于 `.github/workflows/`：`main` 或 `master` 上涉及 Cargo 配置、`src/`、Docker 部署、环境模板、安装脚本或工作流本身的推送，以及 Pull Request，会自动检查 Rust 格式、运行测试并编译发布版本。仅修改 README 与 `docs/` 不会触发 CI。推送形如 `v0.0.3` 的版本标签后，会自动创建 GitHub Release，并构建以下 Linux GNU 二进制包：
 
 - `linux-amd64`（x86_64）
 - `linux-arm64`（aarch64）
@@ -122,7 +136,7 @@ sudo ./install.sh
 文件名使用简化的发行包标签：`linux-amd64` 底层对应 Rust target `x86_64-unknown-linux-gnu`，`linux-arm64` 对应 `aarch64-unknown-linux-gnu`。每个压缩包包含可执行文件、本说明、`docs/` 部署文档、许可证和 `env.example`，同时提供 `.sha256` 校验文件。下载后：
 
 ```sh
-VERSION=v0.0.2
+VERSION=v0.0.3
 sha256sum -c tg-filestreambot-$VERSION-linux-amd64.tar.gz.sha256
 tar -xzf tg-filestreambot-$VERSION-linux-amd64.tar.gz
 ```
@@ -134,7 +148,7 @@ Linux 二进制在 Ubuntu 24.04 上构建，要求 glibc 2.39+，并需要系统
 <https://github.com/users/milangree/packages/container/tg-filestreambot-rust>
 
 ```sh
-docker pull ghcr.io/milangree/tg-filestreambot-rust:v0.0.2
+docker pull ghcr.io/milangree/tg-filestreambot-rust:v0.0.3
 ```
 
 仓库中的 `docker-compose.yml` 已默认引用云包 `ghcr.io/milangree/tg-filestreambot-rust:latest`，`docker compose pull && docker compose up -d` 即可运行。需要本地构建时使用 `docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build`。如需免登录拉取，请打开云包页面将可见性改为 Public。
@@ -142,6 +156,6 @@ docker pull ghcr.io/milangree/tg-filestreambot-rust:v0.0.2
 创建并推送版本标签：
 
 ```sh
-git tag v0.0.2
-git push origin v0.0.2
+git tag v0.0.3
+git push origin v0.0.3
 ```
