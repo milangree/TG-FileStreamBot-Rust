@@ -37,6 +37,7 @@ docker compose logs -f
 - `HOST`、`PORT`、`SESSION_FILE`、`INDEX_FILE`、`ADMIN_SETTINGS_FILE`、`AUTH_SETTINGS_FILE` 已固定为容器内取值；修改宿主机端口请用 `HOST_PORT`。
 - 若宿主机 8080 已被占用，只需换映射端口，容器内仍保持 8080：`HOST_PORT=8081 docker compose up -d`。
 - 重启策略 `unless-stopped`，健康检查地址 `http://127.0.0.1:8080/health`。
+- 通过 `DOWNLOAD_BOT_TOKENS` 配置的子 Bot 仅执行媒体传输；公开归档频道可设置 `LOG_CHANNEL_USERNAME` 让子 Bot 冷启动解析 access_hash，私有频道需先加入频道并等待归档更新预热。
 
 ### 镜像拉取权限
 
@@ -53,9 +54,9 @@ echo "$GITHUB_TOKEN" | docker login ghcr.io -u <用户名> --password-stdin
 | 标签 | 含义 |
 |---|---|
 | `latest` | 最近一次标签发布 |
-| `v0.0.11` 等版本号 | 固定版本，生产环境建议锁定 |
+| `v0.0.12` 等版本号 | 固定版本，生产环境建议锁定 |
 
-锁定版本时，把 `docker-compose.yml` 中 `image:` 的值改为 `ghcr.io/milangree/tg-filestreambot-rust:v0.0.11` 即可。
+锁定版本时，把 `docker-compose.yml` 中 `image:` 的值改为 `ghcr.io/milangree/tg-filestreambot-rust:v0.0.12` 即可。
 
 ### 常用命令
 
@@ -107,7 +108,7 @@ docker run -d --name tg-filestreambot \
   -e AUTH_SETTINGS_FILE=/app/data/auth.json \
   -p 8080:8080 \
   -v tg-filestreambot-data:/app/data \
-  ghcr.io/milangree/tg-filestreambot-rust:v0.0.11
+  ghcr.io/milangree/tg-filestreambot-rust:v0.0.12
 ```
 
 ### 绑定目录
@@ -124,7 +125,7 @@ docker run -d --name tg-filestreambot \
   -e AUTH_SETTINGS_FILE=/app/data/auth.json \
   -p 8080:8080 \
   -v "$PWD/data:/app/data" \
-  ghcr.io/milangree/tg-filestreambot-rust:v0.0.11
+  ghcr.io/milangree/tg-filestreambot-rust:v0.0.12
 ```
 
 ### 运维命令

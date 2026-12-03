@@ -6,6 +6,7 @@
 
 - 通过 Bot API 长轮询接收文件，支持管理员在机器人内动态增删授权用户、设置授权时长，以及按文件类型（图片、视频、文档、压缩包、音频等）开关接收任务。
 - 使用 Grammers 的 MTProto 会话分块读取媒体：优先读取发送者私聊中的原始消息，归档频道作为备份，避开机器人无法解析频道 `access_hash` 导致的 `CHANNEL_INVALID`。
+- 长下载按连续分片重试，成功分片会重置重试预算并记录吞吐；可配置多个仅承接媒体传输的子 Bot 并发分流，主 Bot 仍独占 Bot API 消息处理。
 - 支持文档、照片、视频、音频、动画、贴纸、语音和圆形视频。
 - 回复以三行等宽文本给出文件名、文件大小和下载地址，并附带一个「下载」内联按钮；下载地址只含随机 hash，文件名由服务端 `Content-Disposition` 自动识别，所有输出不使用表情符号。
 - 提供 `/stream/{token}` 和 `/download/{token}` 的 `GET`、`HEAD` 接口，兼容旧版 `/stream/{token}/{filename}` 和 `/download/{token}/{filename}` 路径。
@@ -73,7 +74,10 @@ HTTP 服务监听 `HOST:PORT`。机器人回复中使用 `PUBLIC_URL` 作为公�
 | `ALLOWED_USERS` | 否 | 空 | 以逗号分隔的 Telegram 用户 ID；首次启动用于初始化授权数据，之后请通过机器人命令动态管理 |
 | `STREAM_CONCURRENCY` | 否 | `4` | 同时进行的最大流响应数 |
 | `STREAM_TIMEOUT_SEC` | 否 | `30` | Telegram 每次读取的超时时间 |
-| `STREAM_MAX_RETRIES` | 否 | `3` | Telegram 媒体读取失败后的重试次数 |
+| `STREAM_MAX_RETRIES` | 否 | `3` | Telegram 媒体读取失败后的连续重试次数 |
+| `STREAM_CHUNK_SIZE_BYTES` | 否 | `524288` | Grammers 分片大小；必须为 4096 的整数倍，范围 4096–524288；仅在 `ADMIN_SETTINGS_FILE` 首次创建时作为初始值 |
+| `DOWNLOAD_BOT_TOKENS` | 否 | 空 | 仅承接下载、在线播放和在线预览的子 Bot 令牌，多个用逗号分隔；主 Bot 继续处理所有 Bot API 更新 |
+| `LOG_CHANNEL_USERNAME` | 否 | 空 | 公开归档频道用户名（不带 `@`），用于各媒体 Bot 冷启动解析频道引用；私有频道可留空 |
 | `RUST_LOG` | 否 | `info` | 日志级别过滤器 |
 
 ## 云包快速开始
@@ -100,13 +104,15 @@ docker compose up -d
 | `/info` | 固定展示当前用户的个人信息（姓名、用户名、用户 ID、身份、授权状态） |
 | `/admin` | 管理面板（仅管理员可用） |
 
-管理面板分为四个二级分类：**服务开关**、**性能配置**、**接收类型**、**用户授权**。其中并发、超时、重试三项集中在「性能配置」中调整；「自动调优」已统一命名为设备性能自动调优。所有配置页面提供返回上级与关闭按钮。
+管理面板分为四个二级分类：**服务开关**、**性能配置**、**接收类型**、**用户授权**。其中并发、超时、重试、分片大小四项集中在「性能配置」中调整；分片按钮按 Grammers 支持的 64/128/256/512 KiB 档位切换；「自动调优」已统一命名为设备性能自动调优。所有配置页面提供返回上级与关闭按钮。
 
 **用户授权**：在「用户授权」页面点击「授权用户」或「取消授权」后，按提示发送用户 ID 完成；授权可附带时长（如 `123456 7d`）。页面同时提供授权列表和白名单模式开关。授权数据保存在 `AUTH_SETTINGS_FILE`，首次启动时 `ALLOWED_USERS` 会初始化授权数据并开启白名单模式，之后以文件为准。
 
 **文件类型开关**：在「接收类型」页面可单独开启或关闭文档、视频、音频、压缩包、图片、动画、语音、贴纸八类文件。被关闭的类型发送消息时机器人会提示该类型已关闭且不生成链接。
 
 所有页面禁用表情符号，仅使用文字与 `[开]/[关]` 状态标记。设置保存在 `ADMIN_SETTINGS_FILE`，`ADMIN_IDS` 留空时管理功能关闭。
+
+**媒体工作器与配置来源**：主 Bot 负责唯一的 Bot API 长轮询、命令、按钮和文件归档；`DOWNLOAD_BOT_TOKENS` 中的子 Bot 不接收命令、不建索引，只承接下载、在线播放和在线预览的 MTProto 媒体读取。每个子 Bot 使用独立的 `SESSION_FILE.worker-<token-hash>` 会话，可与主 Bot 并发传输。所有子 Bot 都必须加入 `LOG_CHANNEL` 并具有读取频道消息的权限；公开频道建议同时填写 `LOG_CHANNEL_USERNAME`，各媒体 Bot 可在冷启动时独立解析带 access_hash 的频道引用；私有频道未解析时会等待该 Bot 收到新的归档频道更新后预热。`ADMIN_SETTINGS_FILE` 存在时，其中的设置优先于环境变量；首次创建时使用 `STREAM_*` 环境默认值。启动日志 `已加载流媒体设置` 会打印 `source`、有效分片大小、并发、超时和重试值；`主 Bot 与子 Bot 媒体工作器已初始化` 会打印总数与已就绪数，未就绪的子 Bot 不会被分配任务；每次传输结束会打印工作器与平均吞吐，便于核验实际生效配置。
 
 ## 选项式安装与运维
 
@@ -130,7 +136,7 @@ sudo ./install.sh
 
 ## GitHub 自动构建与发布
 
-工作流位于 `.github/workflows/`：`main` 或 `master` 上涉及 Cargo 配置、`src/`、Docker 部署、环境模板、安装脚本或工作流本身的推送，以及 Pull Request，会自动检查 Rust 格式、运行测试并编译发布版本。仅修改 README 与 `docs/` 不会触发 CI。推送形如 `v0.0.11` 的版本标签后，会自动创建 GitHub Release，并构建以下 Linux GNU 二进制包：
+工作流位于 `.github/workflows/`：`main` 或 `master` 上涉及 Cargo 配置、`src/`、Docker 部署、环境模板、安装脚本或工作流本身的推送，以及 Pull Request，会自动检查 Rust 格式、运行测试并编译发布版本。仅修改 README 与 `docs/` 不会触发 CI。推送形如 `v0.0.12` 的版本标签后，会自动创建 GitHub Release，并构建以下 Linux GNU 二进制包：
 
 - `linux-amd64`（x86_64）
 - `linux-arm64`（aarch64）
@@ -138,7 +144,7 @@ sudo ./install.sh
 文件名使用简化的发行包标签：`linux-amd64` 底层对应 Rust target `x86_64-unknown-linux-gnu`，`linux-arm64` 对应 `aarch64-unknown-linux-gnu`。每个压缩包包含可执行文件、本说明、`docs/` 部署文档、许可证和 `env.example`，同时提供 `.sha256` 校验文件。下载后：
 
 ```sh
-VERSION=v0.0.11
+VERSION=v0.0.12
 sha256sum -c tg-filestreambot-$VERSION-linux-amd64.tar.gz.sha256
 tar -xzf tg-filestreambot-$VERSION-linux-amd64.tar.gz
 ```
@@ -150,7 +156,7 @@ Linux 二进制在 Ubuntu 24.04 上构建，要求 glibc 2.39+，并需要系统
 <https://github.com/users/milangree/packages/container/tg-filestreambot-rust>
 
 ```sh
-docker pull ghcr.io/milangree/tg-filestreambot-rust:v0.0.11
+docker pull ghcr.io/milangree/tg-filestreambot-rust:v0.0.12
 ```
 
 仓库中的 `docker-compose.yml` 已默认引用云包 `ghcr.io/milangree/tg-filestreambot-rust:latest`，`docker compose pull && docker compose up -d` 即可运行。需要本地构建时使用 `docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build`。如需免登录拉取，请打开云包页面将可见性改为 Public。
@@ -158,6 +164,6 @@ docker pull ghcr.io/milangree/tg-filestreambot-rust:v0.0.11
 创建并推送版本标签：
 
 ```sh
-git tag v0.0.11
-git push origin v0.0.11
+git tag v0.0.12
+git push origin v0.0.12
 ```

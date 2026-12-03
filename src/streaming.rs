@@ -23,6 +23,42 @@ use tracing::{error, info, warn};
 
 struct StreamPermit(Arc<AtomicUsize>);
 
+struct TransferMetrics {
+    token: String,
+    worker: String,
+    worker_index: usize,
+    started: std::time::Instant,
+    bytes: u64,
+}
+
+impl TransferMetrics {
+    fn new(token: String, worker: String, worker_index: usize) -> Self {
+        Self {
+            token,
+            worker,
+            worker_index,
+            started: std::time::Instant::now(),
+            bytes: 0,
+        }
+    }
+}
+
+impl Drop for TransferMetrics {
+    fn drop(&mut self) {
+        let elapsed = self.started.elapsed();
+        let seconds = elapsed.as_secs_f64().max(0.001);
+        info!(
+            token = %self.token,
+            worker = %self.worker,
+            worker_index = self.worker_index,
+            bytes = self.bytes,
+            elapsed_ms = elapsed.as_millis() as u64,
+            average_bytes_per_sec = (self.bytes as f64 / seconds) as u64,
+            "媒体传输结束"
+        );
+    }
+}
+
 impl Drop for StreamPermit {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
@@ -114,11 +150,11 @@ async fn serve(
     method: Method,
     attachment: bool,
 ) -> Response<Body> {
-    let Some(mut entry) = state.index.get(&token).await else {
+    let Some(entry) = state.index.get(&token).await else {
         warn!(%token, "索引中不存在该 token");
         return empty(StatusCode::NOT_FOUND);
     };
-    let mut settings = state.admin.snapshot().await;
+    let settings = state.admin.snapshot().await;
     if settings.paused {
         warn!(token = %token, "服务处于暂停状态，拒绝流式请求");
         return empty(StatusCode::SERVICE_UNAVAILABLE);
@@ -177,40 +213,12 @@ async fn serve(
         return response;
     }
 
-    if entry.source_message_id <= 0 {
-        if let Some(message_id) = repair_source_message(&state.client, &entry).await {
-            entry.source_chat_id = entry.owner_id;
-            entry.source_message_id = message_id;
-            if let Err(error) = state.index.insert(entry.clone()).await {
-                warn!(%error, token = %entry.token, "回写源消息索引失败");
-            } else {
-                info!(token = %entry.token, source_message_id = message_id, "已从发送者私聊定位原文件消息");
-            }
-        }
-    }
-
-    let permit = {
-        let _gate = state.stream_gate.lock().await;
-        let latest = state.admin.snapshot().await;
-        if latest.paused {
-            return empty(StatusCode::SERVICE_UNAVAILABLE);
-        }
-        if (attachment && !latest.download_enabled) || (!attachment && !latest.stream_enabled) {
-            return empty(StatusCode::NOT_FOUND);
-        }
-        if state.stream_active.load(Ordering::Acquire) >= latest.stream_concurrency.max(1) {
-            return empty(StatusCode::SERVICE_UNAVAILABLE);
-        }
-        state.stream_active.fetch_add(1, Ordering::AcqRel);
-        settings = latest;
-        StreamPermit(state.stream_active.clone())
+    let permit = match acquire_stream_permit(&state, attachment).await {
+        Some(permit) => permit,
+        None => return empty(StatusCode::SERVICE_UNAVAILABLE),
     };
-    // 优先使用 Bot API 下载：机器人 MTProto 会话无法解析频道 access_hash，
-    // 用 file_id 走 Bot API 可彻底避开 CHANNEL_INVALID。
-    // Bot API getFile 上限为 20MB，超过该体积直接走 MTProto。
-    const BOT_API_MAX: u64 = 20 * 1024 * 1024;
-    if !entry.file_id.is_empty() && entry.file_size <= BOT_API_MAX {
-        match serve_via_bot_api(&state, &entry, start, end, partial).await {
+    let permit = if !entry.file_id.is_empty() && entry.file_size <= BOT_API_MAX {
+        match serve_via_bot_api(&state, &entry, start, end, partial, permit).await {
             Ok(body) => {
                 *response.body_mut() = body;
                 info!(token = %entry.token, start, end, partial, "已通过 Bot API 开始传输");
@@ -220,98 +228,107 @@ async fn serve(
                 warn!(token = %entry.token, %error, "Bot API 下载失败，回退到 MTProto");
             }
         }
-    }
-
-    info!(token = %entry.token, start, end, partial, "开始流式传输");
-    let notify_state = state.clone();
-    let client = state.client.clone();
-    let log_peer = state.log_peer.clone();
-    let source_peer = PeerId::user(entry.source_chat_id).map(|peer| peer.to_ambient_ref());
-    let (mut read_peer, mut read_message_id) = match (source_peer, entry.source_message_id) {
-        (Some(peer), message_id) if message_id > 0 => (peer, message_id),
-        _ => {
-            warn!(
-                token = %entry.token,
-                "索引中没有发送者源消息，回退到归档频道；读取失败时将自动从发送者私聊重新定位"
-            );
-            (log_peer.clone(), entry.channel_message_id)
+        match acquire_stream_permit(&state, attachment).await {
+            Some(permit) => permit,
+            None => return empty(StatusCode::SERVICE_UNAVAILABLE),
         }
+    } else {
+        permit
     };
+    let lease = match state.download_bots.acquire(&entry).await {
+        Some(lease) => lease,
+        None => return empty(StatusCode::SERVICE_UNAVAILABLE),
+    };
+    let client = lease.client().clone();
+    let worker_index = lease.index();
+    let worker_label = lease.label().to_owned();
+    let Some((mut read_peer, mut read_message_id)) = lease.source(&entry).await else {
+        return empty(StatusCode::SERVICE_UNAVAILABLE);
+    };
+    info!(token = %entry.token, worker = %worker_label, start, end, partial, "开始流式传输");
+    let notify_state = state.clone();
     let max_retries = settings.stream_max_retries;
     let stream_timeout = Duration::from_secs(settings.stream_timeout_sec.max(1));
+    let chunk_size = settings.stream_chunk_size_bytes;
     let entry = Arc::new(entry);
     let output = stream! {
         let _permit = permit;
+        let _lease = lease;
+        let mut metrics = TransferMetrics::new(entry.token.clone(), worker_label.clone(), worker_index);
         let mut offset = start;
         let mut retries = 0usize;
         let mut repaired = false;
+        let mut cached_media: Option<Media> = None;
         while offset <= end {
-            let result = timeout(
-                stream_timeout,
-                load_message_media(&client, read_peer.clone(), read_message_id),
-            ).await;
-            let media = match result {
-                Ok(Ok(media)) => media,
-                Ok(Err(error)) => {
-                    let text = error.to_string();
-                    // 频道 access_hash 不可解析时，尝试从发送者私聊重新定位原消息
-                    if text.contains("CHANNEL_INVALID") && !repaired {
-                        repaired = true;
-                        if let Some(message_id) = repair_source_message(&client, &entry).await {
-                            let mut fixed = (*entry).clone();
-                            fixed.source_chat_id = fixed.owner_id;
-                            fixed.source_message_id = message_id;
-                            if let Err(error) = state.index.insert(fixed).await {
-                                warn!(%error, token = %entry.token, "回写源消息索引失败");
+            let media = if let Some(media) = cached_media.clone() {
+                media
+            } else {
+                let result = timeout(
+                    stream_timeout,
+                    load_message_media(&client, read_peer.clone(), read_message_id),
+                ).await;
+                match result {
+                    Ok(Ok(media)) => {
+                        retries = 0;
+                        cached_media = Some(media.clone());
+                        media
+                    }
+                    Ok(Err(error)) => {
+                        let text = error.to_string();
+                        if worker_index == 0 && text.contains("CHANNEL_INVALID") && !repaired {
+                            repaired = true;
+                            if let Some(message_id) = repair_source_message(&client, &entry).await {
+                                let mut fixed = (*entry).clone();
+                                fixed.source_chat_id = fixed.owner_id;
+                                fixed.source_message_id = message_id;
+                                if let Err(error) = state.index.insert(fixed).await {
+                                    warn!(%error, token = %entry.token, "回写源消息索引失败");
+                                }
+                                read_peer = PeerId::user(entry.owner_id)
+                                    .map(|peer| peer.to_ambient_ref())
+                                    .unwrap_or(read_peer);
+                                read_message_id = message_id;
+                                cached_media = None;
+                                info!(token = %entry.token, source_message_id = message_id, "已在读取失败后从发送者私聊重新定位原文件消息");
+                                continue;
                             }
-                            read_peer = PeerId::user(entry.owner_id)
-                                .map(|peer| peer.to_ambient_ref())
-                                .unwrap_or(read_peer);
-                            read_message_id = message_id;
-                            info!(
-                                token = %entry.token,
-                                source_message_id = message_id,
-                                "已在读取失败后从发送者私聊重新定位原文件消息"
-                            );
-                            continue;
                         }
+                        if retries >= max_retries {
+                            let reason = format!("获取归档媒体失败：{error}");
+                            error!(token = %entry.token, worker = %worker_label, message_id = read_message_id, %reason, "流式读取终止");
+                            notify_owner(&notify_state, &entry, &reason).await;
+                            yield Err::<Bytes, io::Error>(io::Error::other(reason));
+                            break;
+                        }
+                        retries += 1;
+                        warn!(%error, token = %entry.token, worker = %worker_label, attempt = retries, "获取 Telegram 媒体信息失败，正在重试");
+                        tokio::time::sleep(backoff(retries)).await;
+                        continue;
                     }
-                    if retries >= max_retries {
-                        let reason = format!("获取归档媒体失败：{error}");
-                        error!(token = %entry.token, message_id = read_message_id, %reason, "流式读取终止");
-                        notify_owner(&notify_state, &entry, &reason).await;
-                        yield Err::<Bytes, io::Error>(io::Error::other(reason));
-                        break;
+                    Err(_) => {
+                        if retries >= max_retries {
+                            let reason = "Telegram 媒体信息请求超时".to_owned();
+                            error!(token = %entry.token, worker = %worker_label, message_id = read_message_id, %reason, "流式读取终止");
+                            notify_owner(&notify_state, &entry, &reason).await;
+                            yield Err::<Bytes, io::Error>(io::Error::new(io::ErrorKind::TimedOut, reason));
+                            break;
+                        }
+                        retries += 1;
+                        tokio::time::sleep(backoff(retries)).await;
+                        continue;
                     }
-                    retries += 1;
-                    warn!(%error, token = %entry.token, "获取 Telegram 媒体信息失败，正在重试");
-                    tokio::time::sleep(backoff(retries)).await;
-                    continue;
-                }
-                Err(_) => {
-                    if retries >= max_retries {
-                        let reason = "Telegram 媒体信息请求超时".to_owned();
-                        error!(token = %entry.token, message_id = read_message_id, %reason, "流式读取终止");
-                        notify_owner(&notify_state, &entry, &reason).await;
-                        yield Err::<Bytes, io::Error>(io::Error::new(io::ErrorKind::TimedOut, reason));
-                        break;
-                    }
-                    retries += 1;
-                    tokio::time::sleep(backoff(retries)).await;
-                    continue;
                 }
             };
             let downloadable = match media {
                 Media::Document(_) | Media::Photo(_) | Media::Sticker(_) => media,
                 _ => {
-                    let reason = "归档消息中没有可下载的媒体".to_owned();
-                    error!(token = %entry.token, message_id = read_message_id, %reason, "流式读取终止");
-                    notify_owner(&notify_state, &entry, &reason).await;
+                    let reason = "归档消息中没有可下载的媒体";
+                    error!(token = %entry.token, worker = %worker_label, message_id = read_message_id, reason, "流式读取终止");
+                    notify_owner(&notify_state, &entry, reason).await;
                     yield Err::<Bytes, io::Error>(io::Error::other(reason));
                     break;
                 }
             };
-            let chunk_size = 512 * 1024usize;
             let aligned = (offset / chunk_size as u64) * chunk_size as u64;
             let skip_chunks = (aligned / chunk_size as u64) as i32;
             let discard = (offset - aligned) as usize;
@@ -323,6 +340,7 @@ async fn serve(
             loop {
                 match timeout(stream_timeout, iter.next()).await {
                     Ok(Ok(Some(mut chunk))) => {
+                        retries = 0;
                         if first && discard > 0 {
                             first = false;
                             if discard >= chunk.len() {
@@ -337,10 +355,14 @@ async fn serve(
                         let remaining = (end - offset + 1) as usize;
                         if chunk.len() > remaining { chunk.truncate(remaining); }
                         offset += chunk.len() as u64;
+                        metrics.bytes += chunk.len() as u64;
                         yield Ok::<Bytes, io::Error>(Bytes::from(chunk));
                         if offset > end { break; }
                     }
-                    Ok(Ok(None)) => break,
+                    Ok(Ok(None)) => {
+                        download_error = Some("Telegram 媒体读取提前结束".to_owned());
+                        break;
+                    }
                     Ok(Err(error)) => {
                         download_error = Some(error.to_string());
                         break;
@@ -355,19 +377,19 @@ async fn serve(
             if let Some(error) = download_error {
                 if retries >= max_retries {
                     let reason = format!("Telegram 媒体下载失败：{error}");
-                    error!(token = %entry.token, message_id = read_message_id, offset, %reason, "流式读取终止");
+                    error!(token = %entry.token, worker = %worker_label, message_id = read_message_id, offset, %reason, "流式读取终止");
                     notify_owner(&notify_state, &entry, &reason).await;
                     yield Err::<Bytes, io::Error>(io::Error::other(reason));
                     break;
                 }
                 retries += 1;
-                warn!(token = %entry.token, offset, %error, "Telegram 媒体下载失败，正在重试");
+                warn!(token = %entry.token, worker = %worker_label, offset, attempt = retries, %error, "Telegram 媒体下载失败，正在重试");
                 tokio::time::sleep(backoff(retries)).await;
                 continue;
             }
             let reason = "Telegram 返回的数据少于索引记录的文件大小";
-            error!(token = %entry.token, message_id = read_message_id, offset, %reason, "流式读取终止");
-            notify_owner(&notify_state, &entry, &reason).await;
+            error!(token = %entry.token, worker = %worker_label, message_id = read_message_id, offset, reason, "流式读取终止");
+            notify_owner(&notify_state, &entry, reason).await;
             yield Err::<Bytes, io::Error>(io::Error::new(io::ErrorKind::UnexpectedEof, reason));
             break;
         }
@@ -485,13 +507,31 @@ fn content_disposition(kind: &str, filename: &str) -> String {
     format!("{kind}; filename=\"{safe}\"; filename*=UTF-8''{encoded}")
 }
 
-/// 通过 Bot API 的 getFile + HTTP Range 拉取媒体，避开 MTProto 频道访问限制。
+const BOT_API_MAX: u64 = 20 * 1024 * 1024;
+
+async fn acquire_stream_permit(state: &AppState, attachment: bool) -> Option<StreamPermit> {
+    let _gate = state.stream_gate.lock().await;
+    let latest = state.admin.snapshot().await;
+    if latest.paused
+        || (attachment && !latest.download_enabled)
+        || (!attachment && !latest.stream_enabled)
+        || state.stream_active.load(Ordering::Acquire) >= latest.stream_concurrency.max(1)
+    {
+        return None;
+    }
+    state.stream_active.fetch_add(1, Ordering::AcqRel);
+    Some(StreamPermit(state.stream_active.clone()))
+}
+
+/// 通过 Bot API 的 getFile + HTTP Range 拉取小文件，兼容旧索引中的 file_id。
+/// 该路径只使用主 Bot 的 file_id；大文件仍统一走 MTProto 分片下载。
 async fn serve_via_bot_api(
     state: &AppState,
     entry: &FileEntry,
     start: u64,
     end: u64,
     partial: bool,
+    permit: StreamPermit,
 ) -> anyhow::Result<Body> {
     let api = format!(
         "https://api.telegram.org/bot{}/getFile",
@@ -510,38 +550,71 @@ async fn serve_via_bot_api(
         .await?;
     if !response
         .get("ok")
-        .and_then(|v| v.as_bool())
+        .and_then(|value| value.as_bool())
         .unwrap_or(false)
     {
         anyhow::bail!(
             "getFile 失败：{}",
             response
                 .get("description")
-                .and_then(|v| v.as_str())
+                .and_then(|value| value.as_str())
                 .unwrap_or("未知错误")
         );
     }
     let file_path = response
         .get("result")
-        .and_then(|r| r.get("file_path"))
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow::anyhow!("getFile 响应缺少 file_path"))?
-        .to_owned();
+        .and_then(|result| result.get("file_path"))
+        .and_then(|value| value.as_str())
+        .ok_or_else(|| anyhow::anyhow!("getFile 响应缺少 file_path"))?;
     let url = format!(
         "https://api.telegram.org/file/bot{}/{}",
         state.config.bot_token, file_path
     );
-    let last = if partial {
-        format!("bytes={start}-{end}")
+    let request = client.get(url);
+    let request = if partial {
+        request.header("Range", format!("bytes={start}-{end}"))
     } else {
-        format!("bytes={start}-")
+        request
     };
-    let upstream = client.get(&url).header("Range", last).send().await?;
-    if !upstream.status().is_success() && upstream.status() != reqwest::StatusCode::PARTIAL_CONTENT
+    let upstream = request.send().await?;
+    let expected_len = end.saturating_sub(start).saturating_add(1);
+    let expected_status = if partial {
+        reqwest::StatusCode::PARTIAL_CONTENT
+    } else {
+        reqwest::StatusCode::OK
+    };
+    if upstream.status() != expected_status {
+        anyhow::bail!(
+            "Bot API 文件下载返回状态 {}，期望 {}",
+            upstream.status(),
+            expected_status
+        );
+    }
+    if partial {
+        let expected_range = format!("bytes {start}-{end}/{}", entry.file_size);
+        let actual_range = upstream
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|value| value.to_str().ok());
+        if actual_range != Some(expected_range.as_str()) {
+            anyhow::bail!(
+                "Bot API 文件下载 Content-Range {:?}，期望 {}",
+                actual_range,
+                expected_range
+            );
+        }
+    }
+    if let Some(content_length) = upstream.content_length()
+        && content_length != expected_len
     {
-        anyhow::bail!("Bot API 文件下载返回状态 {}", upstream.status());
+        anyhow::bail!(
+            "Bot API 文件下载长度 {}，期望 {}",
+            content_length,
+            expected_len
+        );
     }
     let chunks = async_stream::stream! {
+        let _permit = permit;
         let mut stream = upstream.bytes_stream();
         while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
             match chunk {

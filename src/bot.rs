@@ -542,6 +542,7 @@ async fn process_callback(
     } else if action.starts_with("concurrency:")
         || action.starts_with("timeout:")
         || action.starts_with("retry:")
+        || action.starts_with("chunk:")
         || action == "tune"
         || action == "reset"
     {
@@ -696,13 +697,17 @@ async fn performance_panel_with(
     s: &AdminSettings,
 ) -> (String, serde_json::Value) {
     let text = format!(
-        "<b>性能配置</b>\n\n最大并发：<code>{}</code>\n读取超时：<code>{}</code> 秒\n重试次数：<code>{}</code>\n\n自动调优会根据设备 CPU 与内存重新设置以上三项。",
-        s.stream_concurrency, s.stream_timeout_sec, s.stream_max_retries
+        "<b>性能配置</b>\n\n最大并发：<code>{}</code>\n读取超时：<code>{}</code> 秒\n重试次数：<code>{}</code>\n分片大小：<code>{}</code> KiB\n\n自动调优会根据设备 CPU 与内存重新设置以上四项。",
+        s.stream_concurrency,
+        s.stream_timeout_sec,
+        s.stream_max_retries,
+        s.stream_chunk_size_bytes / 1024
     );
     let markup = serde_json::json!({"inline_keyboard": [
         [nav_button("－", "admin:concurrency:-"), nav_button(&format!("并发 {}", s.stream_concurrency), "admin:noop"), nav_button("＋", "admin:concurrency:+")],
         [nav_button("－", "admin:timeout:-"), nav_button(&format!("超时 {}s", s.stream_timeout_sec), "admin:noop"), nav_button("＋", "admin:timeout:+")],
         [nav_button("－", "admin:retry:-"), nav_button(&format!("重试 {}", s.stream_max_retries), "admin:noop"), nav_button("＋", "admin:retry:+")],
+        [nav_button("－", "admin:chunk:-"), nav_button(&format!("分片 {}KiB", s.stream_chunk_size_bytes / 1024), "admin:noop"), nav_button("＋", "admin:chunk:+")],
         [nav_button("自动调优", "admin:tune"), nav_button("恢复默认", "admin:reset")],
         [nav_button("返回管理面板", "admin:menu:admin"), nav_button("关闭", "admin:close")],
     ]});

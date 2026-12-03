@@ -7,6 +7,7 @@ pub struct Config {
     pub api_hash: String,
     pub bot_token: String,
     pub log_channel: i64,
+    pub log_channel_username: Option<String>,
     pub bind: SocketAddr,
     pub public_url: String,
     pub hash_length: usize,
@@ -19,6 +20,8 @@ pub struct Config {
     pub stream_concurrency: usize,
     pub stream_timeout: Duration,
     pub stream_max_retries: usize,
+    pub stream_chunk_size_bytes: usize,
+    pub download_bot_tokens: Vec<String>,
 }
 
 impl Config {
@@ -30,6 +33,10 @@ impl Config {
         let log_channel = required("LOG_CHANNEL")?
             .parse()
             .context("LOG_CHANNEL 必须是 Bot API 聊天 ID")?;
+        let log_channel_username = match value("LOG_CHANNEL_USERNAME", "").trim() {
+            "" => None,
+            username => Some(username.trim_start_matches('@').to_owned()),
+        };
         let host = value("HOST", "0.0.0.0");
         let port: u16 = value("PORT", "8080")
             .parse()
@@ -64,11 +71,30 @@ impl Config {
         let stream_max_retries = value("STREAM_MAX_RETRIES", "3")
             .parse()
             .context("STREAM_MAX_RETRIES 必须是整数")?;
+        let stream_chunk_size_bytes = value("STREAM_CHUNK_SIZE_BYTES", "524288")
+            .parse()
+            .context("STREAM_CHUNK_SIZE_BYTES 必须是整数")?;
+        if !(4096..=524288).contains(&stream_chunk_size_bytes)
+            || stream_chunk_size_bytes % 4096 != 0
+        {
+            bail!("STREAM_CHUNK_SIZE_BYTES 必须介于 4096 和 524288 字节之间，且为 4096 的整数倍");
+        }
+        let download_bot_tokens = value("DOWNLOAD_BOT_TOKENS", "")
+            .split(',')
+            .map(str::trim)
+            .filter(|token| !token.is_empty() && *token != bot_token)
+            .fold(Vec::new(), |mut tokens, token| {
+                if !tokens.iter().any(|existing| existing == token) {
+                    tokens.push(token.to_owned());
+                }
+                tokens
+            });
         Ok(Self {
             api_id,
             api_hash,
             bot_token,
             log_channel,
+            log_channel_username,
             bind,
             public_url,
             hash_length,
@@ -81,6 +107,8 @@ impl Config {
             stream_concurrency,
             stream_timeout,
             stream_max_retries,
+            stream_chunk_size_bytes,
+            download_bot_tokens,
         })
     }
 }

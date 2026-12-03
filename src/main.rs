@@ -3,19 +3,18 @@ mod auth;
 mod backup;
 mod bot;
 mod config;
+mod download_bots;
 mod store;
 mod streaming;
 
 use admin::{AdminControl, AdminSettings};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use auth::AuthControl;
 use config::Config;
+use download_bots::{DownloadBotPool, token_bot_id};
 use grammers_client::Client;
 use grammers_mtsender::SenderPool;
-use grammers_session::{
-    storages::SqliteSession,
-    types::{PeerId, PeerRef},
-};
+use grammers_session::storages::SqliteSession;
 use std::{
     collections::HashMap,
     sync::{Arc, atomic::AtomicUsize},
@@ -37,10 +36,10 @@ pub enum PendingInput {
 pub struct AppState {
     pub config: Arc<Config>,
     pub client: Client,
-    pub log_peer: PeerRef,
     pub index: FileIndex,
     pub admin: AdminControl,
     pub auth: AuthControl,
+    pub download_bots: DownloadBotPool,
     pub stream_gate: Arc<tokio::sync::Mutex<()>>,
     pub stream_active: Arc<AtomicUsize>,
     pub pending: Arc<RwLock<HashMap<i64, PendingInput>>>,
@@ -95,9 +94,50 @@ async fn main() -> Result<()> {
             .await
             .context("通过 MTProto 登录 Telegram 机器人失败")?;
     }
-    let log_peer = PeerId::from_bot_api_dialog_id(config.log_channel)
-        .context("LOG_CHANNEL 不是有效的 Bot API 对话 ID")?
-        .to_ambient_ref();
+    let expected_bot_id = token_bot_id(&config.bot_token)?;
+    let actual_bot_id = client
+        .get_me()
+        .await
+        .context("读取主 Bot 身份失败")?
+        .id()
+        .bare_id()
+        .context("主 Bot 身份不是用户")?;
+    ensure!(
+        actual_bot_id == expected_bot_id,
+        "主 Bot 会话身份与令牌不匹配：期望 {expected_bot_id}，实际 {actual_bot_id}"
+    );
+    info!(bot_id = actual_bot_id, "主 Bot 身份已校验");
+    let main_update_stream = client
+        .stream_updates(
+            updates,
+            grammers_mtsender::UpdatesConfiguration { catch_up: true },
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("启动主 Bot 媒体工作器更新流失败：{error}"))?;
+    let download_bots = DownloadBotPool::new(
+        client.clone(),
+        main_update_stream,
+        &config.download_bot_tokens,
+        config.api_id,
+        &config.api_hash,
+        &config.session_path,
+        config.log_channel,
+        config.log_channel_username.as_deref(),
+    )
+    .await?;
+    let media_workers = download_bots.len();
+    let media_workers_ready = download_bots.ready_len().await;
+    info!(
+        media_workers,
+        media_workers_ready, "主 Bot 与子 Bot 媒体工作器已初始化"
+    );
+    if media_workers_ready < media_workers {
+        tracing::warn!(
+            media_workers,
+            media_workers_ready,
+            "部分媒体工作器尚未获得归档频道引用，将不会被分配任务"
+        );
+    }
     let index = FileIndex::open(&config.index_path).await?;
     let admin = AdminControl::open(
         config.admin_settings_path.clone(),
@@ -105,10 +145,20 @@ async fn main() -> Result<()> {
             stream_concurrency: config.stream_concurrency,
             stream_timeout_sec: config.stream_timeout.as_secs(),
             stream_max_retries: config.stream_max_retries,
+            stream_chunk_size_bytes: config.stream_chunk_size_bytes,
             ..AdminSettings::default()
         },
     )
     .await?;
+    let effective_settings = admin.snapshot().await;
+    info!(
+        source = admin.settings_source(),
+        chunk_size_bytes = effective_settings.stream_chunk_size_bytes,
+        max_concurrency = effective_settings.stream_concurrency,
+        timeout_sec = effective_settings.stream_timeout_sec,
+        max_retries = effective_settings.stream_max_retries,
+        "已加载流媒体设置"
+    );
     let auth = AuthControl::open(
         config.auth_settings_path.clone(),
         &config.allowed_users,
@@ -120,10 +170,10 @@ async fn main() -> Result<()> {
         stream_active: Arc::new(AtomicUsize::new(0)),
         config: config.clone(),
         client: client.clone(),
-        log_peer,
         index,
         admin,
         auth,
+        download_bots,
         pending: Arc::new(RwLock::new(HashMap::new())),
     };
 
@@ -133,31 +183,6 @@ async fn main() -> Result<()> {
             tracing::error!(%error, "Bot API 长轮询已停止");
         }
     });
-    tokio::spawn(async move {
-        let mut stream = match client
-            .stream_updates(
-                updates,
-                grammers_mtsender::UpdatesConfiguration { catch_up: true },
-            )
-            .await
-        {
-            Ok(stream) => stream,
-            Err(error) => {
-                tracing::error!(%error, "启动 MTProto 更新流失败");
-                return;
-            }
-        };
-        loop {
-            match stream.next().await {
-                Ok(_update) => {}
-                Err(error) => {
-                    tracing::warn!(%error, "MTProto 更新流发生错误");
-                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                }
-            }
-        }
-    });
-
     let app = streaming::router(state);
     let listener = tokio::net::TcpListener::bind(config.bind)
         .await
