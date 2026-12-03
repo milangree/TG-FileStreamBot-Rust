@@ -428,7 +428,18 @@ fn parse_range(value: Option<&HeaderValue>, size: u64) -> Result<Option<(u64, u6
 }
 
 fn content_disposition(kind: &str, filename: &str) -> String {
-    let safe = filename.replace(['\r', '\n', '"', '\\'], "_");
+    // filename= 回退值必须是 ASCII，否则 HeaderValue::from_str 会拒绝整个响应头；
+    // 非 ASCII 字符用下划线替代，完整名称通过 filename*=UTF-8'' 传递。
+    let safe: String = filename
+        .chars()
+        .map(|c| {
+            if c.is_ascii() && !matches!(c, '\r' | '\n' | '"' | '\\' | '\0') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
     let encoded = urlencoding::encode(filename);
     format!("{kind}; filename=\"{safe}\"; filename*=UTF-8''{encoded}")
 }
@@ -462,5 +473,24 @@ async fn notify_owner(state: &AppState, entry: &FileEntry, reason: &str) {
         }
         Ok(_) => {}
         Err(error) => warn!(%error, "发送失败通知到 Telegram 失败"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::content_disposition;
+    use axum::http::HeaderValue;
+
+    #[test]
+    fn content_disposition_is_ascii_safe_for_unicode_names() {
+        let name = "出差偷吃的女秘书_爱玩熊熊Telegram@sheshewu.mp4";
+        let header = content_disposition("attachment", name);
+        // 整个头必须是 ASCII，否则 HeaderValue::from_str 会失败并回退成 inline
+        assert!(header.is_ascii(), "响应头含非 ASCII 字符：{header}");
+        assert!(HeaderValue::from_str(&header).is_ok());
+        assert!(header.starts_with("attachment; filename="));
+        // 完整名称通过 filename*=UTF-8'' 保留
+        assert!(header.contains("filename*=UTF-8''"));
+        assert!(header.contains("@sheshewu.mp4"));
     }
 }
