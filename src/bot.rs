@@ -883,6 +883,37 @@ async fn process_message(
             .first_or_octet_stream()
             .to_string()
     });
+
+    // 查重：同一文件（按 Telegram 文件唯一 ID）已存在时直接返回首次生成的链接，
+    // 不再转发到归档频道，避免重复占用频道空间。
+    if let Some(existing) = state.index.find_duplicate(&file.file_unique_id).await {
+        // 清理历史上重复转发到归档频道的消息（保留首次那条），并移除多余的索引条目
+        cleanup_duplicates(http, state, &file.file_unique_id, &existing.token).await;
+
+        let download = format!("{}/download/{}", state.config.public_url, existing.token);
+        let stream = format!("{}/stream/{}", state.config.public_url, existing.token);
+        let reply = format!(
+            "文件名：<code>{}</code>\n文件大小：<code>{}</code>\n\n下载地址：<code>{}</code>",
+            escape_html(&existing.file_name),
+            human_size(existing.file_size),
+            escape_html(&download)
+        );
+        let keyboard = serde_json::json!({
+            "inline_keyboard": [[
+                {"text": "在线播放", "url": stream},
+                {"text": "下载", "url": download}
+            ]]
+        });
+        send_html_with_keyboard(http, &state.config, message.chat.id, &reply, keyboard).await?;
+        info!(
+            message_id = message.message_id,
+            %existing.token,
+            file_unique_id = %file.file_unique_id,
+            "重复文件已存在，返回首次链接且不转发"
+        );
+        return Ok(());
+    }
+
     let token_full = make_hash(&file_name, file_size, &mime_type, &file.file_unique_id);
     let token = state
         .index
@@ -913,8 +944,9 @@ async fn process_message(
     state.index.insert(entry).await?;
     // 下载链接只使用随机 hash，文件名由服务端 Content-Disposition 自动识别
     let download = format!("{}/download/{}", state.config.public_url, token);
+    let stream = format!("{}/stream/{}", state.config.public_url, token);
     let mut reply = format!(
-        "文件名：<code>{}</code>\n文件大小：<code>{}</code>\n下载地址：<code>{}</code>",
+        "文件名：<code>{}</code>\n文件大小：<code>{}</code>\n\n下载地址：<code>{}</code>",
         escape_html(&file_name),
         human_size(file_size),
         escape_html(&download)
@@ -924,6 +956,7 @@ async fn process_message(
     }
     let keyboard = serde_json::json!({
         "inline_keyboard": [[
+            {"text": "在线播放", "url": stream},
             {"text": "下载", "url": download}
         ]]
     });
@@ -1014,6 +1047,38 @@ fn extract_file(message: &IncomingMessage) -> Option<TgFile> {
             mime_type: Some("image/jpeg".into()),
             file_size: p.file_size,
         })
+}
+
+/// 清理同一文件的重复索引与已转发的归档消息，仅保留 keep_token 对应的首次条目。
+async fn cleanup_duplicates(
+    http: &HttpClient,
+    state: &AppState,
+    file_unique_id: &str,
+    keep_token: &str,
+) {
+    let entries = state.index.list_by_file_unique_id(file_unique_id).await;
+    for entry in entries {
+        if entry.token == keep_token {
+            continue;
+        }
+        // 删除归档频道中多余的消息
+        if entry.channel_message_id > 0 {
+            let payload = serde_json::json!({
+                "chat_id": state.config.log_channel,
+                "message_id": entry.channel_message_id,
+            });
+            if let Err(error) =
+                bot_api_call::<bool>(http, &state.config, "deleteMessage", &payload).await
+            {
+                warn!(%error, token = %entry.token, "删除重复归档消息失败");
+            }
+        }
+        if let Err(error) = state.index.remove(&entry.token).await {
+            warn!(%error, token = %entry.token, "移除重复索引失败");
+        } else {
+            info!(token = %entry.token, keep = %keep_token, "已清理重复索引条目");
+        }
+    }
 }
 
 async fn send_text(http: &HttpClient, config: &Config, chat_id: i64, text: &str) -> Result<()> {
