@@ -1,0 +1,8 @@
+# 本地构建覆盖文件（可选）
+#
+# 默认 docker-compose.yml 直接使用 GHCR 云包；需要改源码或自建镜像时叠加本文件：
+#   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+services:
+  tg-filestreambot:
+    build: .
+    image: tg-filestreambot-rust:local

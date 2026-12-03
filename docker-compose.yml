@@ -1,0 +1,22 @@
+services:
+  tg-filestreambot:
+    # 云包：发布在 GHCR 的官方多架构镜像，无需本地编译
+    # 仓库：https://github.com/milangree/TG-FileStreamBot-Rust
+    # 包名与仓库名一致（小写）：https://github.com/users/milangree/packages/container/tg-filestreambot-rust
+    image: ghcr.io/milangree/tg-filestreambot-rust:latest
+    restart: unless-stopped
+    env_file:
+      - fsb.env
+    ports:
+      - "${HOST_PORT:-8080}:8080"
+    volumes:
+      - tg-filestreambot-data:/app/data
+    environment:
+      HOST: 0.0.0.0
+      PORT: 8080
+      SESSION_FILE: /app/data/bot.session
+      INDEX_FILE: /app/data/files.json
+      ADMIN_SETTINGS_FILE: /app/data/admin-settings.json
+
+volumes:
+  tg-filestreambot-data:

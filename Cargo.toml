@@ -1,0 +1,31 @@
+[package]
+name = "tg-filestreambot-rs"
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.89"
+license = "AGPL-3.0-or-later"
+description = "Rust 版 Telegram 文件在线播放机器人"
+
+[[bin]]
+name = "tg-filestreambot"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+async-stream = "0.3"
+axum = { version = "0.8", features = ["http1", "tokio", "query", "json"] }
+bytes = "1"
+dotenvy = "0.15"
+futures-util = "0.3"
+grammers-client = "0.12"
+grammers-mtsender = "0.12"
+grammers-session = "0.12"
+md5 = "0.8"
+mime_guess = "2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time", "fs", "net"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+urlencoding = "2"
