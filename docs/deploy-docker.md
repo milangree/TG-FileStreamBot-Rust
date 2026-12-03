@@ -35,6 +35,7 @@ docker compose logs -f
 - 容器内固定监听 `8080`，宿主机端口为 `${HOST_PORT:-8080}`。
 - 会话、索引、管理设置写入命名卷 `tg-filestreambot-data`（挂载到 `/app/data`）。
 - `HOST`、`PORT`、`SESSION_FILE`、`INDEX_FILE`、`ADMIN_SETTINGS_FILE` 已固定为容器内取值；修改宿主机端口请用 `HOST_PORT`。
+- 若宿主机 8080 已被占用，只需换映射端口，容器内仍保持 8080：`HOST_PORT=8081 docker compose up -d`。
 - 重启策略 `unless-stopped`，健康检查地址 `http://127.0.0.1:8080/health`。
 
 ### 镜像拉取权限

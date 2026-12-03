@@ -85,7 +85,7 @@ docker compose pull
 docker compose up -d
 ```
 
-容器内服务固定监听 `8080` 端口，宿主机端口默认为 `8080`，可通过 `HOST_PORT` 修改。会话和索引保存在命名卷 `tg-filestreambot-data` 中。使用反向代理时，请将 `PUBLIC_URL` 指向公网 HTTPS 地址。健康检查地址为 `/health`。云包为私有时要先改为 Public 或 `docker login ghcr.io`。
+容器内服务固定监听 `8080` 端口，宿主机端口默认为 `8080`，可通过 `HOST_PORT` 修改。若 8080 已被占用，用 `HOST_PORT=8081 docker compose up -d`，不要改容器内的 `PORT`。会话和索引保存在命名卷 `tg-filestreambot-data` 中。使用反向代理时，请将 `PUBLIC_URL` 指向公网 HTTPS 地址。健康检查地址为 `/health`。云包为私有时要先改为 Public 或 `docker login ghcr.io`。
 
 ## 管理员按钮面板
 

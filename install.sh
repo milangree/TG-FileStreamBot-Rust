@@ -47,6 +47,10 @@ install_docker() {
   need_root || return $?
   ensure_docker_compose
   ensure_config
+  local port="${HOST_PORT:-8080}"
+  if command -v ss >/dev/null 2>&1 && ss -ltn 2>/dev/null | awk 'NR>1{print $4}' | grep -qE "[:.]${port}$"; then
+    fail "宿主机端口 ${port} 已被占用：请先停止占用进程（ss -ltnp | grep :${port}），或用 HOST_PORT=<空闲端口> 重新运行。"
+  fi
   # 镜像以 UID 10001 运行，绑定目录必须可写，否则 SQLite 会话创建失败。
   chown -R 10001:10001 "$DATA_DIR" 2>/dev/null || true
   cat > "$COMPOSE_FILE" <<EOF

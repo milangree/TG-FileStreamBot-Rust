@@ -5,6 +5,7 @@
 | 现象 | 原因 | 处理 |
 |---|---|---|
 | 启动报 `409 Conflict` | 设置了 webhook，或运行了多个实例 | 调用 `deleteWebhook`，确认只有一个进程 |
+| 启动报 `address already in use` / 端口 8080 被占用 | 宿主机上已有服务监听该端口 | `ss -ltnp \| grep :8080` 或 `docker ps` 找到占用；Docker 用 `HOST_PORT=8081 docker compose up -d`，本机/systemd 改 `PORT` 后重启 |
 | `401 Unauthorized` | `BOT_TOKEN` 错误或已吊销 | 在 BotFather 重新签发令牌 |
 | 启动提示 `LOG_CHANNEL` 不是有效对话 ID | 填了用户名或非 `-100` 数字 | 按[准备归档频道](README.md#准备归档频道)重新获取 |
 | 机器人不响应文件 | 用户不在 `ALLOWED_USERS`，或已暂停接收 | 检查白名单与 `/admin` 面板状态 |
