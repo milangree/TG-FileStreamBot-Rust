@@ -18,6 +18,9 @@
 | 返回 503 | 管理员暂停服务，或并发已满 | 打开 `/admin` 恢复或调高并发；检查 `STREAM_CONCURRENCY` |
 | 容器日志报 SQLite 只读 | 绑定目录属主不是 `10001` | `sudo chown -R 10001:10001 ./data` |
 | `docker compose pull` denied | 云包为私有 | 打开[云包页面](https://github.com/users/milangree/packages/container/tg-filestreambot-rust)改为 Public，或 `docker login ghcr.io` |
+| 子 Bot 显示“等待归档频道上下文” | 子 Bot 会话尚未拿到该频道的 `access_hash`，或未加入归档频道 | 将每个子 Bot 加入 `LOG_CHANNEL` 并授予读取权限；等待下一条归档消息让过滤更新流预热。若已看到“媒体工作器已就绪”，它即可承接已有索引的频道消息 |
+| 长文件后段变慢或重试耗尽 | 旧实现按整个响应累计重试，长传输偶发错误会耗尽预算；Telegram 也可能按连接限速 | 升级到 v0.0.12；成功分片会重置连续重试计数。用管理员面板调整 64/128/256/512 KiB，并从 `已加载流媒体设置` 与 `媒体传输结束` 日志核验有效值和平均吞吐 |
+| 日志中 `source=admin_settings_file` 与环境变量不同 | `ADMIN_SETTINGS_FILE` 已存在，JSON 设置优先 | 在机器人“性能配置”调整，或备份后删除设置文件再重启以重新读取 `STREAM_*` 环境默认值 |
 | 重启后全部链接失效 | 数据目录未挂载持久卷 | 挂载 `/app/data` 后重新发送文件 |
 | 首启动长时间无响应 | 服务器无法直连 Telegram | 检查出站 443 与 DNS；MTProto 需要访问 Telegram 数据中心 |
 | 时间漂移导致连接失败 | 系统时钟偏差过大 | 启用 NTP 同步 |
@@ -34,6 +37,9 @@ docker compose logs --tail=200
 
 # 健康检查
 curl -sS http://127.0.0.1:8080/health
+
+# 配置与工作器核验（systemd）
+journalctl -u tg-filestreambot --since '10 min ago' --no-pager | grep -E '已加载流媒体设置|媒体工作器|媒体传输结束'
 ```
 
 提交问题时请附：部署方式、系统与架构、`RUST_LOG=debug` 日志片段，并务必抹掉 `BOT_TOKEN`、`API_HASH` 等凭据。

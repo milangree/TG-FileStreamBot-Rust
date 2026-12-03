@@ -13,7 +13,7 @@ docker run --rm -v tg-filestreambot-data:/data -v "$PWD":/backup alpine \
 sudo tar -czf tgfsb-data-$(date +%F).tar.gz -C /opt/tg-filestreambot data fsb.env
 ```
 
-至少保存 `bot.session`、`files.json`、`admin-settings.json` 与 `fsb.env`。`bot.session` 含会话凭据，应按密钥对待。
+至少保存 `bot.session`、`files.json`、`admin-settings.json`、所有 `bot.session.worker-*` 子 Bot 会话与 `fsb.env`。这些 SQLite 会话含登录凭据，应按密钥对待。
 
 ## 升级
 
@@ -72,6 +72,11 @@ curl -s -o /dev/null -w '%{http_code}\n' -r 0-1023 \
 
 # 5. HEAD 不返回响应体
 curl -sI "https://files.example.com/stream/<令牌>"
+
+# 6. 核验有效配置来源、分片大小与媒体工作器
+journalctl -u tg-filestreambot --since '10 min ago' --no-pager | grep -E '已加载流媒体设置|媒体工作器已连接|媒体工作器已就绪|媒体传输结束'
+# 应看到 source=environment_defaults 或 source=admin_settings_file、chunk_size_bytes=65536/131072/262144/524288，
+# 以及 media_workers 数量；公开频道配置 LOG_CHANNEL_USERNAME 后子 Bot 应在启动时就绪，私有频道则需首次归档更新后出现“媒体工作器已就绪”。
 ```
 
 若 `PUBLIC_URL` 与实际访问地址不一致，第 4 步会连不上；若索引或会话丢失，令牌会返回 404。

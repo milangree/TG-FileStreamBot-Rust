@@ -51,7 +51,7 @@ set +a
 cargo run --release
 ```
 
-首次启动会用机器人令牌登录 MTProto 并创建 `data/bot.session`。看到 HTTP 服务开始监听的日志后即可访问。
+首次启动会用机器人令牌登录 MTProto 并创建 `data/bot.session`。如果配置了 `DOWNLOAD_BOT_TOKENS`，还会为每个子 Bot 创建 `data/bot.session.worker-<token-hash>` 独立会话；这些子 Bot 只承接媒体读取。看到 HTTP 服务开始监听的日志后即可访问。
 
 ## 验证
 

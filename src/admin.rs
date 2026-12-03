@@ -3,6 +3,20 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 use tokio::{fs, sync::RwLock};
 
+pub const SUPPORTED_CHUNK_SIZES: [usize; 4] = [64 * 1024, 128 * 1024, 256 * 1024, 512 * 1024];
+pub const MIN_CHUNK_SIZE: usize = 4 * 1024;
+pub const MAX_CHUNK_SIZE: usize = 512 * 1024;
+
+pub fn is_supported_chunk_size(size: usize) -> bool {
+    (MIN_CHUNK_SIZE..=MAX_CHUNK_SIZE).contains(&size) && size % MIN_CHUNK_SIZE == 0
+}
+
+fn normalize_chunk_size(size: usize) -> usize {
+    let bounded = size.clamp(MIN_CHUNK_SIZE, MAX_CHUNK_SIZE);
+    let rounded = ((bounded + MIN_CHUNK_SIZE / 2) / MIN_CHUNK_SIZE) * MIN_CHUNK_SIZE;
+    rounded.min(MAX_CHUNK_SIZE)
+}
+
 /// 可单独开关的文件类型。新增类型时只需在这里加一项并更新默认映射。
 pub const FILE_TYPE_KEYS: [&str; 8] = [
     "document",
@@ -39,6 +53,7 @@ pub fn default_file_types() -> BTreeMap<String, bool> {
 #[derive(Clone)]
 pub struct AdminControl {
     path: PathBuf,
+    source: &'static str,
     settings: Arc<RwLock<AdminSettings>>,
 }
 
@@ -52,6 +67,8 @@ pub struct AdminSettings {
     pub stream_concurrency: usize,
     pub stream_timeout_sec: u64,
     pub stream_max_retries: usize,
+    /// Grammers MTProto 下载分片大小，必须为 4 KiB 的整数倍且不超过 512 KiB。
+    pub stream_chunk_size_bytes: usize,
     /// 各文件类型是否允许接收生成任务；缺省全部开启
     #[serde(default = "default_file_types")]
     pub file_types: BTreeMap<String, bool>,
@@ -74,6 +91,7 @@ impl Default for AdminSettings {
             stream_concurrency: 4,
             stream_timeout_sec: 30,
             stream_max_retries: 3,
+            stream_chunk_size_bytes: 512 * 1024,
             file_types: default_file_types(),
         }
     }
@@ -108,6 +126,7 @@ pub async fn auto_tuned_settings() -> AdminSettings {
         stream_concurrency: parallelism.saturating_mul(2).clamp(1, 32).min(memory_cap),
         stream_timeout_sec: 30,
         stream_max_retries: 3,
+        stream_chunk_size_bytes: 512 * 1024,
         file_types: default_file_types(),
     }
 }
@@ -119,23 +138,48 @@ impl AdminControl {
                 .await
                 .with_context(|| format!("创建管理员设置目录失败：{}", parent.display()))?;
         }
-        let settings = match fs::read(&path).await {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .with_context(|| format!("解析管理员设置失败：{}", path.display()))?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => defaults,
+        let (mut settings, source) = match fs::read(&path).await {
+            Ok(bytes) => (
+                serde_json::from_slice(&bytes)
+                    .with_context(|| format!("解析管理员设置失败：{}", path.display()))?,
+                "admin_settings_file",
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                (defaults, "environment_defaults")
+            }
             Err(error) => {
                 return Err(error)
                     .with_context(|| format!("读取管理员设置失败：{}", path.display()));
             }
         };
-        Ok(Self {
-            path,
-            settings: Arc::new(RwLock::new(settings)),
-        })
+        let original_chunk_size = settings.stream_chunk_size_bytes;
+        settings.stream_chunk_size_bytes = normalize_chunk_size(original_chunk_size);
+        if original_chunk_size != settings.stream_chunk_size_bytes {
+            tracing::warn!(
+                configured_bytes = original_chunk_size,
+                effective_bytes = settings.stream_chunk_size_bytes,
+                "配置文件中的分片大小已规范化到 Grammers 支持范围"
+            );
+        }
+        let control = Self {
+            path: path.clone(),
+            source,
+            settings: Arc::new(RwLock::new(settings.clone())),
+        };
+        if source == "environment_defaults" {
+            control.persist(&settings).await?;
+        } else if original_chunk_size != settings.stream_chunk_size_bytes {
+            control.persist(&settings).await?;
+        }
+        Ok(control)
     }
 
     pub async fn snapshot(&self) -> AdminSettings {
         self.settings.read().await.clone()
+    }
+
+    pub fn settings_source(&self) -> &'static str {
+        self.source
     }
 
     pub async fn update(&self, action: &str) -> Result<AdminSettings> {
@@ -156,6 +200,18 @@ impl AdminControl {
             "timeout:-" => {
                 next.stream_timeout_sec = next.stream_timeout_sec.saturating_sub(5).max(5)
             }
+            "chunk:+" | "chunk:-" => {
+                let current = SUPPORTED_CHUNK_SIZES
+                    .iter()
+                    .position(|size| *size == next.stream_chunk_size_bytes)
+                    .unwrap_or(SUPPORTED_CHUNK_SIZES.len() - 1);
+                let next_index = if action == "chunk:+" {
+                    (current + 1).min(SUPPORTED_CHUNK_SIZES.len() - 1)
+                } else {
+                    current.saturating_sub(1)
+                };
+                next.stream_chunk_size_bytes = SUPPORTED_CHUNK_SIZES[next_index];
+            }
             "tune" => {
                 let file_types = next.file_types.clone();
                 next = auto_tuned_settings().await;
@@ -164,7 +220,13 @@ impl AdminControl {
             "reset" => next = AdminSettings::default(),
             _ => {
                 // 文件类型开关：形如 type:document / type:image
-                if let Some(key) = action.strip_prefix("type:") {
+                if let Some(raw_size) = action.strip_prefix("chunk:") {
+                    let size = raw_size.parse::<usize>().context("分片大小必须是字节数")?;
+                    if !is_supported_chunk_size(size) {
+                        bail!("分片大小必须介于 4096 和 524288 字节之间，且为 4096 的整数倍");
+                    }
+                    next.stream_chunk_size_bytes = size;
+                } else if let Some(key) = action.strip_prefix("type:") {
                     if !FILE_TYPE_KEYS.contains(&key) {
                         bail!("未知的文件类型：{key}");
                     }
@@ -175,7 +237,13 @@ impl AdminControl {
                 }
             }
         }
-        let bytes = serde_json::to_vec_pretty(&next)?;
+        self.persist(&next).await?;
+        *current = next.clone();
+        Ok(next)
+    }
+
+    async fn persist(&self, settings: &AdminSettings) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(settings)?;
         let temporary = self.path.with_extension("json.tmp");
         fs::write(&temporary, bytes)
             .await
@@ -183,7 +251,64 @@ impl AdminControl {
         fs::rename(&temporary, &self.path)
             .await
             .with_context(|| format!("更新管理员设置失败：{}", self.path.display()))?;
-        *current = next.clone();
-        Ok(next)
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AdminControl, AdminSettings, SUPPORTED_CHUNK_SIZES};
+
+    fn temp_path(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "tgfsb-admin-{name}-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    #[tokio::test]
+    async fn chunk_actions_follow_supported_sizes_and_persist() {
+        let path = temp_path("chunk");
+        let control = AdminControl::open(path.clone(), AdminSettings::default())
+            .await
+            .unwrap();
+        assert_eq!(control.settings_source(), "environment_defaults");
+        assert_eq!(control.snapshot().await.stream_chunk_size_bytes, 512 * 1024);
+        let updated = control.update("chunk:-").await.unwrap();
+        assert_eq!(updated.stream_chunk_size_bytes, SUPPORTED_CHUNK_SIZES[2]);
+        let reopened = AdminControl::open(
+            path.clone(),
+            AdminSettings {
+                stream_chunk_size_bytes: 64 * 1024,
+                ..AdminSettings::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(reopened.settings_source(), "admin_settings_file");
+        assert_eq!(
+            reopened.snapshot().await.stream_chunk_size_bytes,
+            SUPPORTED_CHUNK_SIZES[2]
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn old_settings_without_chunk_field_use_default() {
+        let path = temp_path("legacy");
+        std::fs::write(
+            &path,
+            r#"{"paused":false,"accepting_uploads":true,"stream_enabled":true,"download_enabled":true,"stream_concurrency":4,"stream_timeout_sec":30,"stream_max_retries":3,"file_types":{}}"#,
+        )
+        .unwrap();
+        let control = AdminControl::open(path.clone(), AdminSettings::default())
+            .await
+            .unwrap();
+        assert_eq!(control.snapshot().await.stream_chunk_size_bytes, 512 * 1024);
+        let _ = std::fs::remove_file(path);
     }
 }

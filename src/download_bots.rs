@@ -1,0 +1,500 @@
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use anyhow::{Context, Result, ensure};
+use grammers_client::{Client, update::Update};
+use grammers_mtsender::{InvocationError, SenderPool, UpdatesConfiguration};
+use grammers_session::{
+    storages::SqliteSession,
+    types::{PeerId, PeerKind, PeerRef},
+};
+use tokio::sync::{Mutex, RwLock};
+use tracing::{info, warn};
+
+use crate::store::FileEntry;
+
+#[derive(Clone)]
+pub struct DownloadBotPool {
+    workers: Arc<Vec<Arc<DownloadWorker>>>,
+    next: Arc<AtomicUsize>,
+    // Protect the short selection + reservation section. It is never held during a download.
+    reservation: Arc<Mutex<()>>,
+}
+
+pub struct DownloadWorker {
+    index: usize,
+    label: String,
+    client: Client,
+    channel_peer: Arc<RwLock<Option<PeerRef>>>,
+    available: AtomicBool,
+    active: AtomicUsize,
+}
+
+pub struct DownloadLease {
+    worker: Arc<DownloadWorker>,
+}
+
+impl Drop for DownloadLease {
+    fn drop(&mut self) {
+        self.worker.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl DownloadBotPool {
+    pub async fn new(
+        main_client: Client,
+        main_updates: grammers_client::client::UpdateStream,
+        sub_tokens: &[String],
+        api_id: i32,
+        api_hash: &str,
+        session_path: &Path,
+        log_channel: i64,
+        log_channel_username: Option<&str>,
+    ) -> Result<Self> {
+        let channel_id = PeerId::from_bot_api_dialog_id(log_channel)
+            .context("LOG_CHANNEL 不是有效的 Bot API 聊天 ID")?;
+        let main_channel_peer =
+            resolve_channel_peer(&main_client, channel_id, log_channel_username).await;
+        if main_channel_peer.is_some() {
+            info!("主 Bot 已解析归档频道，可读取历史归档媒体");
+        } else {
+            warn!("主 Bot 暂无带访问权限的归档频道引用，历史归档媒体将在频道引用预热后可用");
+        }
+        let main = Arc::new(DownloadWorker {
+            index: 0,
+            label: "main".to_owned(),
+            client: main_client.clone(),
+            channel_peer: Arc::new(RwLock::new(main_channel_peer)),
+            available: AtomicBool::new(true),
+            active: AtomicUsize::new(0),
+        });
+        spawn_peer_cache(
+            main.clone(),
+            main_updates,
+            channel_id,
+            log_channel_username.map(str::to_owned),
+        );
+
+        let mut workers = vec![main];
+        for (index, token) in sub_tokens.iter().enumerate() {
+            let worker_index = index + 1;
+            let worker_session_path = worker_session_path(session_path, token);
+            let worker = match connect_worker(
+                worker_index,
+                token,
+                api_id,
+                api_hash,
+                &worker_session_path,
+                channel_id,
+                log_channel_username,
+            )
+            .await
+            {
+                Ok(worker) => worker,
+                Err(error) => {
+                    warn!(worker = worker_index, %error, "子 Bot 媒体工作器初始化失败，继续使用可用工作器");
+                    continue;
+                }
+            };
+            workers.push(worker);
+        }
+        Ok(Self {
+            workers: Arc::new(workers),
+            next: Arc::new(AtomicUsize::new(0)),
+            reservation: Arc::new(Mutex::new(())),
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.workers.len()
+    }
+
+    pub async fn ready_len(&self) -> usize {
+        let mut ready = 0;
+        for worker in self.workers.iter() {
+            if worker.available.load(Ordering::Acquire)
+                && (worker.index == 0 || worker.channel_peer.read().await.is_some())
+            {
+                ready += 1;
+            }
+        }
+        ready
+    }
+
+    pub async fn acquire(&self, entry: &FileEntry) -> Option<DownloadLease> {
+        let _reservation = self.reservation.lock().await;
+        let len = self.workers.len();
+        if len == 0 {
+            return None;
+        }
+        let start = self.next.fetch_add(1, Ordering::Relaxed) % len;
+        let mut selected: Option<Arc<DownloadWorker>> = None;
+        for step in 0..len {
+            let worker = &self.workers[(start + step) % len];
+            if !worker.can_serve(entry).await {
+                continue;
+            }
+            if selected.as_ref().is_none_or(|current| {
+                worker.active.load(Ordering::Acquire) < current.active.load(Ordering::Acquire)
+            }) {
+                selected = Some(worker.clone());
+            }
+        }
+        let selected = selected?;
+        selected.active.fetch_add(1, Ordering::AcqRel);
+        Some(DownloadLease { worker: selected })
+    }
+}
+
+impl DownloadWorker {
+    async fn can_serve(&self, entry: &FileEntry) -> bool {
+        if !self.available.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.index == 0
+            && entry.source_message_id > 0
+            && entry.source_chat_id == entry.owner_id
+            && PeerId::user(entry.owner_id).is_some()
+        {
+            return true;
+        }
+        entry.channel_message_id > 0 && self.channel_peer.read().await.is_some()
+    }
+}
+
+impl DownloadLease {
+    pub fn client(&self) -> &Client {
+        &self.worker.client
+    }
+
+    pub fn index(&self) -> usize {
+        self.worker.index
+    }
+
+    pub fn label(&self) -> &str {
+        &self.worker.label
+    }
+
+    pub async fn source(&self, entry: &FileEntry) -> Option<(PeerRef, i32)> {
+        // New uploads are private-chat messages, so source_chat_id must match owner_id.
+        // Invalid/legacy values fall through to the archive channel instead of being
+        // interpreted as a user peer and producing a misleading CHANNEL_INVALID.
+        if self.worker.index == 0
+            && entry.source_message_id > 0
+            && entry.source_chat_id == entry.owner_id
+        {
+            let peer = PeerId::user(entry.owner_id)?;
+            return Some((peer.to_ambient_ref(), entry.source_message_id));
+        }
+        if entry.channel_message_id <= 0 {
+            return None;
+        }
+        self.worker
+            .channel_peer
+            .read()
+            .await
+            .clone()
+            .map(|peer| (peer, entry.channel_message_id))
+    }
+}
+
+async fn connect_worker(
+    index: usize,
+    token: &str,
+    api_id: i32,
+    api_hash: &str,
+    session_path: &Path,
+    channel_id: PeerId,
+    channel_username: Option<&str>,
+) -> Result<Arc<DownloadWorker>> {
+    let expected_bot_id = token_bot_id(token)?;
+    if let Some(parent) = session_path.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .with_context(|| format!("创建子 Bot 会话目录失败：{}", parent.display()))?;
+    }
+    let session = Arc::new(
+        SqliteSession::open(session_path)
+            .await
+            .with_context(|| format!("打开子 Bot 会话失败：{}", session_path.display()))?,
+    );
+    let SenderPool {
+        runner,
+        handle,
+        updates,
+    } = SenderPool::new(session, api_id);
+    tokio::spawn(async move {
+        runner.run().await;
+        warn!(worker = index, "子 Bot MTProto 发送器池已停止");
+    });
+    let client = Client::new(handle);
+    if !client
+        .is_authorized()
+        .await
+        .context("检查子 Bot Telegram 授权状态失败")?
+    {
+        client
+            .bot_sign_in(token, api_hash)
+            .await
+            .context("子 Bot MTProto 登录失败")?;
+    }
+    // A stable token-derived session path plus this check prevents token reordering or
+    // replacement from silently running the wrong Bot identity from an old SQLite file.
+    let actual_bot_id = client
+        .get_me()
+        .await
+        .context("读取子 Bot 身份失败")?
+        .id()
+        .bare_id()
+        .context("子 Bot 身份不是用户")?;
+    ensure!(
+        actual_bot_id == expected_bot_id,
+        "子 Bot 会话身份与令牌不匹配：期望 {expected_bot_id}，实际 {actual_bot_id}"
+    );
+    info!(worker = index, bot_id = actual_bot_id, "子 Bot 身份已校验");
+
+    // Resolve the archive channel immediately when the child session has access to it.
+    // If Telegram does not return an access hash yet, the filtered update stream below
+    // will warm the session on a later archive message without handling Bot API events.
+    let channel_peer = resolve_channel_peer(&client, channel_id, channel_username).await;
+    if channel_peer.is_some() {
+        info!(worker = index, "子 Bot 已解析归档频道，可立即承接媒体任务");
+    } else {
+        info!(
+            worker = index,
+            "子 Bot 暂无归档频道引用，等待归档频道更新预热"
+        );
+    }
+    let worker = Arc::new(DownloadWorker {
+        index,
+        label: format!("sub-{index}"),
+        client: client.clone(),
+        channel_peer: Arc::new(RwLock::new(channel_peer)),
+        available: AtomicBool::new(true),
+        active: AtomicUsize::new(0),
+    });
+    let update_stream = client
+        .stream_updates(updates, UpdatesConfiguration { catch_up: true })
+        .await
+        .map_err(|error| anyhow::anyhow!("启动子 Bot 媒体工作器更新流失败：{error}"))?;
+    spawn_peer_cache(
+        worker.clone(),
+        update_stream,
+        channel_id,
+        channel_username.map(str::to_owned),
+    );
+    info!(
+        worker = index,
+        "子 Bot 媒体工作器已连接，等待归档频道上下文"
+    );
+    Ok(worker)
+}
+
+pub(crate) fn token_bot_id(token: &str) -> Result<i64> {
+    let (id, _) = token
+        .split_once(':')
+        .context("子 Bot 令牌格式无效，缺少 bot id")?;
+    let id = id.parse::<i64>().context("子 Bot 令牌中的 bot id 无效")?;
+    ensure!(id > 0, "子 Bot 令牌中的 bot id 必须为正数");
+    Ok(id)
+}
+
+async fn resolve_channel_peer(
+    client: &Client,
+    channel_id: PeerId,
+    channel_username: Option<&str>,
+) -> Option<PeerRef> {
+    if let Some(peer_ref) = resolve_numeric_channel_peer(client, channel_id).await {
+        return Some(peer_ref);
+    }
+    let Some(username) = channel_username else {
+        warn!("归档频道暂未解析成功，未配置 LOG_CHANNEL_USERNAME，将等待频道更新预热");
+        return None;
+    };
+    match client.resolve_username(username).await {
+        Ok(Some(peer)) => match peer.to_ref().await {
+            Ok(Some(peer_ref)) if valid_channel_peer(peer_ref, channel_id) => {
+                info!(username, "已通过 LOG_CHANNEL_USERNAME 解析归档频道");
+                return Some(peer_ref);
+            }
+            Ok(Some(peer_ref)) => {
+                warn!(
+                    username,
+                    peer_id = ?peer_ref.id,
+                    access_hash = peer_ref.auth.hash(),
+                    "LOG_CHANNEL_USERNAME 与 LOG_CHANNEL 不匹配或缺少有效 access_hash"
+                );
+                return None;
+            }
+            Ok(None) => {
+                warn!(username, "LOG_CHANNEL_USERNAME 解析后未获得可用频道引用");
+                return None;
+            }
+            Err(error) => {
+                warn!(username, %error, "LOG_CHANNEL_USERNAME 转换频道引用失败");
+                return None;
+            }
+        },
+        Ok(None) => warn!(username, "LOG_CHANNEL_USERNAME 不存在"),
+        Err(error) => warn!(username, %error, "LOG_CHANNEL_USERNAME 解析失败"),
+    }
+    None
+}
+
+async fn resolve_numeric_channel_peer(client: &Client, channel_id: PeerId) -> Option<PeerRef> {
+    match client.resolve_peer(channel_id.to_ambient_ref()).await {
+        Ok(peer) => match peer.to_ref().await {
+            Ok(Some(peer_ref)) if valid_channel_peer(peer_ref, channel_id) => Some(peer_ref),
+            Ok(Some(peer_ref)) => {
+                warn!(
+                    peer_id = ?peer_ref.id,
+                    access_hash = peer_ref.auth.hash(),
+                    "归档频道引用缺少有效 access_hash，尝试其它解析方式"
+                );
+                None
+            }
+            Ok(None) => {
+                warn!("解析归档频道后未获得可用引用");
+                None
+            }
+            Err(error) => {
+                warn!(%error, "转换归档频道引用失败");
+                None
+            }
+        },
+        Err(error) => {
+            warn!(%error, "按 LOG_CHANNEL 数字 ID 解析归档频道失败");
+            None
+        }
+    }
+}
+
+fn valid_channel_peer(peer: PeerRef, expected_id: PeerId) -> bool {
+    peer.id == expected_id && peer.id.kind() == PeerKind::Channel && peer.auth.hash() != 0
+}
+
+fn spawn_peer_cache(
+    worker: Arc<DownloadWorker>,
+    mut stream: grammers_client::client::UpdateStream,
+    channel_id: PeerId,
+    channel_username: Option<String>,
+) {
+    tokio::spawn(async move {
+        if let Err(error) = stream.sync_update_state().await {
+            warn!(worker = worker.index, %error, "初始化媒体工作器更新状态失败");
+        }
+        let mut sync_tick = tokio::time::interval(Duration::from_secs(60));
+        sync_tick.tick().await;
+        loop {
+            let result = tokio::select! {
+                _ = sync_tick.tick() => {
+                    if let Err(error) = stream.sync_update_state().await {
+                        warn!(worker = worker.index, %error, "同步媒体工作器更新状态失败");
+                    }
+                    if worker.channel_peer.read().await.is_none()
+                        && let Some(peer) = resolve_channel_peer(
+                            &worker.client,
+                            channel_id,
+                            channel_username.as_deref(),
+                        )
+                        .await
+                    {
+                        *worker.channel_peer.write().await = Some(peer);
+                        info!(worker = worker.index, "媒体工作器重试解析归档频道后已就绪");
+                    }
+                    continue;
+                }
+                result = stream.next() => result,
+            };
+            let update = match result {
+                Ok(update) => update,
+                Err(InvocationError::Dropped(reason)) => {
+                    if worker.index != 0 {
+                        worker.available.store(false, Ordering::Release);
+                    }
+                    warn!(
+                        worker = worker.index,
+                        reason,
+                        "媒体工作器更新流已关闭；子 Bot 标记为不可用，主 Bot 保留媒体读取能力"
+                    );
+                    break;
+                }
+                Err(error) => {
+                    if worker.index != 0 {
+                        worker.available.store(false, Ordering::Release);
+                    }
+                    warn!(
+                        worker = worker.index,
+                        %error,
+                        "媒体工作器更新流发生错误；子 Bot 标记为不可用，主 Bot 保留媒体读取能力"
+                    );
+                    break;
+                }
+            };
+            match update {
+                Update::NewMessage(message) | Update::MessageEdited(message)
+                    if message.peer_id() == channel_id =>
+                {
+                    match message.peer_ref().await {
+                        Ok(Some(peer)) if valid_channel_peer(peer, channel_id) => {
+                            *worker.channel_peer.write().await = Some(peer);
+                            info!(
+                                worker = worker.index,
+                                "媒体工作器已就绪，可读取归档频道文件"
+                            );
+                        }
+                        Ok(Some(peer)) => {
+                            warn!(
+                                worker = worker.index,
+                                peer_id = ?peer.id,
+                                access_hash = peer.auth.hash(),
+                                "收到的归档频道引用无效，继续等待有效引用"
+                            );
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            warn!(worker = worker.index, %error, "缓存归档频道引用失败")
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+}
+
+fn worker_session_path(base: &Path, token: &str) -> PathBuf {
+    let token_hash = format!("{:x}", md5::compute(token.as_bytes()));
+    let suffix = &token_hash[..16];
+    let mut name = base.as_os_str().to_os_string();
+    name.push(format!(".worker-{suffix}"));
+    PathBuf::from(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{token_bot_id, worker_session_path};
+    use std::path::Path;
+
+    #[test]
+    fn token_identity_is_parsed_without_logging_secret() {
+        assert_eq!(token_bot_id("12345:secret").unwrap(), 12345);
+        assert!(token_bot_id("bad-token").is_err());
+        assert!(token_bot_id("0:secret").is_err());
+    }
+
+    #[test]
+    fn worker_session_path_is_stable_and_token_specific() {
+        let base = Path::new("data/bot.session");
+        let first = worker_session_path(base, "12345:one");
+        assert_eq!(first, worker_session_path(base, "12345:one"));
+        assert_ne!(first, worker_session_path(base, "12345:two"));
+        assert!(first.to_string_lossy().contains(".worker-"));
+    }
+}

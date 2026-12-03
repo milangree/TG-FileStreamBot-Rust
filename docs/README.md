@@ -61,6 +61,7 @@
    - 公开频道：`curl "https://api.telegram.org/bot<BOT_TOKEN>/getChat?chat_id=@频道用户名"`，返回的 `id` 即为频道 ID。
    - 私有频道：在任意频道消息上「复制链接」，得到 `https://t.me/c/1234567890/5`，中间数字前加 `-100`，即 `-1001234567890`。
 4. 填入 `LOG_CHANNEL`，必须是 `-100` 开头的数字，不能是频道用户名。
+5. 如果配置了 `DOWNLOAD_BOT_TOKENS`，把每个子 Bot 也加入该频道并授予读取消息权限。子 Bot 仅承接下载、在线播放和在线预览，不处理命令、文件归档或索引；每个子 Bot 会使用独立的 `SESSION_FILE.worker-<token-hash>` 会话。公开频道可同时在 `LOG_CHANNEL_USERNAME` 填用户名（不带 `@`），让每个媒体 Bot 冷启动时独立解析频道 access_hash；私有频道留空并等待新归档消息预热。
 
 ### 管理员与白名单
 
@@ -85,7 +86,8 @@
 
 | 文件 | 变量 | 说明 |
 |---|---|---|
-| `bot.session` | `SESSION_FILE` | MTProto 登录会话（SQLite），丢失后需重新登录 |
+| `bot.session` | `SESSION_FILE` | 主 Bot MTProto 登录会话（SQLite），丢失后需重新登录 |
+| `bot.session.worker-<token-hash>` | 自动生成 | 子 Bot 独立 MTProto 会话；备份、迁移或清理时必须与对应子 Bot token 一起处理 |
 | `files.json` | `INDEX_FILE` | 链接令牌 → 归档频道消息 ID 与发送者源消息 ID 的索引 |
 | `admin-settings.json` | `ADMIN_SETTINGS_FILE` | 管理面板持久化设置 |
 | `auth.json` | `AUTH_SETTINGS_FILE` | 用户授权数据与白名单模式 |

@@ -16,7 +16,7 @@
 ## 下载并校验
 
 ```sh
-VERSION=v0.0.11
+VERSION=v0.0.12
 TARGET=linux-amd64     # arm64 换成 linux-arm64
 BASE="https://github.com/milangree/TG-FileStreamBot-Rust/releases/download/$VERSION"
 curl -fLO "$BASE/tg-filestreambot-$VERSION-$TARGET.tar.gz"
@@ -45,6 +45,8 @@ sudo install -m 755 "tg-filestreambot-$VERSION-$TARGET/tg-filestreambot" /opt/tg
 sudo install -m 600 "tg-filestreambot-$VERSION-$TARGET/env.example" /opt/tg-filestreambot/fsb.env
 sudo editor /opt/tg-filestreambot/fsb.env
 ```
+
+配置 `DOWNLOAD_BOT_TOKENS` 后，把每个子 Bot 加入归档频道；公开频道可填写 `LOG_CHANNEL_USERNAME`（不带 `@`）以便媒体 Bot 冷启动解析频道引用。
 
 systemd unit 与[方式二的 3.3 节](deploy-systemd.md#创建-systemd-服务)相同，创建后执行 `daemon-reload` 并 `enable --now`。
 
