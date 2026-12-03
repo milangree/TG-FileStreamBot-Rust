@@ -1,5 +1,6 @@
 mod admin;
 mod auth;
+mod backup;
 mod bot;
 mod config;
 mod store;
@@ -61,6 +62,12 @@ async fn main() -> Result<()> {
     }
     if let Some(parent) = config.session_path.parent() {
         tokio::fs::create_dir_all(parent).await?;
+    }
+    // 清理历史遗留的备份文件，避免长期累积占用磁盘
+    if let Some(dir) = config.index_path.parent() {
+        backup::prune_backups(dir, "files.json").await;
+        backup::prune_backups(dir, "auth.json").await;
+        backup::prune_backups(dir, "admin-settings.json").await;
     }
     let session = Arc::new(
         SqliteSession::open(&config.session_path)

@@ -207,7 +207,9 @@ async fn serve(
     };
     // 优先使用 Bot API 下载：机器人 MTProto 会话无法解析频道 access_hash，
     // 用 file_id 走 Bot API 可彻底避开 CHANNEL_INVALID。
-    if !entry.file_id.is_empty() {
+    // Bot API getFile 上限为 20MB，超过该体积直接走 MTProto。
+    const BOT_API_MAX: u64 = 20 * 1024 * 1024;
+    if !entry.file_id.is_empty() && entry.file_size <= BOT_API_MAX {
         match serve_via_bot_api(&state, &entry, start, end, partial).await {
             Ok(body) => {
                 *response.body_mut() = body;
