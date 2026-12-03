@@ -31,6 +31,14 @@ impl Drop for StreamPermit {
 
 pub fn router(state: AppState) -> Router {
     Router::new()
+        .route(
+            "/stream/{token}/{filename}",
+            get(stream_named_get).head(stream_named_head),
+        )
+        .route(
+            "/download/{token}/{filename}",
+            get(download_named_get).head(download_named_head),
+        )
         .route("/stream/{token}", get(stream_get).head(stream_head))
         .route("/download/{token}", get(download_get).head(download_head))
         .route("/health", get(|| async { "ok" }))
@@ -58,9 +66,42 @@ async fn download_head(
 ) -> Response<Body> {
     serve(state, token, headers, Method::HEAD, true).await
 }
+
 async fn download_get(
     State(state): State<AppState>,
     Path(token): Path<String>,
+    headers: HeaderMap,
+) -> Response<Body> {
+    serve(state, token, headers, Method::GET, true).await
+}
+
+async fn stream_named_head(
+    State(state): State<AppState>,
+    Path((token, _filename)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response<Body> {
+    serve(state, token, headers, Method::HEAD, false).await
+}
+
+async fn stream_named_get(
+    State(state): State<AppState>,
+    Path((token, _filename)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response<Body> {
+    serve(state, token, headers, Method::GET, false).await
+}
+
+async fn download_named_head(
+    State(state): State<AppState>,
+    Path((token, _filename)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response<Body> {
+    serve(state, token, headers, Method::HEAD, true).await
+}
+
+async fn download_named_get(
+    State(state): State<AppState>,
+    Path((token, _filename)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response<Body> {
     serve(state, token, headers, Method::GET, true).await
@@ -402,14 +443,17 @@ async fn notify_owner(state: &AppState, entry: &FileEntry, reason: &str) {
     if entry.owner_id == 0 {
         return;
     }
+    let encoded_file_name = urlencoding::encode(&entry.file_name);
     let text = format!(
-        "⚠️ 文件读取失败\n📁 {}\n原因：{}\n\n在线播放：{}/stream/{}\n下载：{}/download/{}",
+        "⚠️ 文件读取失败\n📁 {}\n原因：{}\n\n在线播放：{}/stream/{}/{}\n下载：{}/download/{}/{}",
         entry.file_name,
         reason,
         state.config.public_url,
         entry.token,
+        encoded_file_name,
         state.config.public_url,
-        entry.token
+        entry.token,
+        encoded_file_name
     );
     let url = format!(
         "https://api.telegram.org/bot{}/sendMessage",

@@ -382,8 +382,15 @@ async fn process_message(
         source_message_id: message.message_id,
     };
     state.index.insert(entry).await?;
-    let link = format!("{}/stream/{}", state.config.public_url, token);
-    let download = format!("{}/download/{}", state.config.public_url, token);
+    let encoded_file_name = urlencoding::encode(&file_name);
+    let link = format!(
+        "{}/stream/{}/{}",
+        state.config.public_url, token, encoded_file_name
+    );
+    let download = format!(
+        "{}/download/{}/{}",
+        state.config.public_url, token, encoded_file_name
+    );
     let mut reply = format!(
         "📁 <b>{}</b>\n💾 {}\n\n▶️ 在线播放\n<code>{}</code>\n⬇️ 下载\n<code>{}</code>",
         escape_html(&file_name),

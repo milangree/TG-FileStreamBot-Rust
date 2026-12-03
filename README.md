@@ -8,7 +8,7 @@
 - 使用 Grammers 的 MTProto 会话分块读取媒体：优先读取发送者私聊中的原始消息，归档频道作为备份，避开机器人无法解析频道 `access_hash` 导致的 `CHANNEL_INVALID`。
 - 支持文档、照片、视频、音频、动画、贴纸、语音和圆形视频。
 - 回复使用 Telegram 原生内联按钮提供「▶️ 在线播放」「⬇️ 下载」，同时以等宽代码块给出可复制链接，文件大小按 B/KB/MB/GB 显示。
-- 提供 `/stream/{token}` 和 `/download/{token}` 的 `GET`、`HEAD` 接口。
+- 提供 `/stream/{token}/{filename}` 和 `/download/{token}/{filename}` 的 `GET`、`HEAD` 接口；文件名用于生成可读链接，旧的 `/stream/{token}` 和 `/download/{token}` 链接仍可使用。
 - 支持单段 HTTP 字节范围请求，按 HTTP 标准返回 `206 Partial Content`（部分内容）或 `416 Range Not Satisfiable`（范围不可满足），并设置 `Content-Range` 和 `Accept-Ranges`。
 - 使用 JSON 文件持久保存链接索引，使用 SQLite 文件持久保存 Telegram 会话，默认位于 `data/`。
 
