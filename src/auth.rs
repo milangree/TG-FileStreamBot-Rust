@@ -72,6 +72,31 @@ pub struct AuthStore {
     pub users: HashMap<i64, Option<i64>>,
     /// true = 仅授权用户可用；false = 所有用户可用
     pub whitelist_mode: bool,
+    /// user_id -> 展示用的用户名与姓名，便于在授权列表中辨识
+    #[serde(default)]
+    pub profiles: HashMap<i64, UserProfile>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserProfile {
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub first_name: Option<String>,
+}
+
+impl UserProfile {
+    pub fn label(&self, user_id: i64) -> String {
+        let name = self
+            .first_name
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .unwrap_or("未知姓名");
+        match self.username.as_deref().filter(|value| !value.is_empty()) {
+            Some(username) => format!("{user_id} @{username} {name}"),
+            None => format!("{user_id} {name}"),
+        }
+    }
 }
 
 impl Default for AuthStore {
@@ -79,6 +104,7 @@ impl Default for AuthStore {
         Self {
             users: HashMap::new(),
             whitelist_mode: false,
+            profiles: HashMap::new(),
         }
     }
 }
@@ -193,6 +219,62 @@ impl AuthControl {
         Ok(grant)
     }
 
+    /// 在现有授权基础上追加时长；永久授权保持不变，未授权用户按 now + seconds 起算。
+    pub async fn extend(&self, user_id: i64, seconds: i64) -> Result<Grant> {
+        let mut store = self.store.write().await;
+        let existing = store.users.get(&user_id).copied();
+        let grant = match existing {
+            // 永久授权无需延长
+            Some(None) => Grant::Permanent,
+            // 限时授权：从当前到期时间或当前时刻向后顺延
+            Some(Some(expires_at)) => {
+                let base = expires_at.max(now_sec());
+                Grant::ExpiresAt(base + seconds)
+            }
+            // 未授权：从现在开始计时
+            None => Grant::ExpiresAt(now_sec() + seconds),
+        };
+        let stored = match grant {
+            Grant::Permanent => None,
+            Grant::ExpiresAt(ts) => Some(ts),
+        };
+        store.users.insert(user_id, stored);
+        self.persist(&store).await?;
+        Ok(grant)
+    }
+
+    /// 记录用户的展示信息（用户名与姓名），用于授权列表展示。
+    pub async fn remember_profile(
+        &self,
+        user_id: i64,
+        username: Option<&str>,
+        first_name: Option<&str>,
+    ) -> Result<()> {
+        let profile = UserProfile {
+            username: username.map(str::to_owned),
+            first_name: first_name.map(str::to_owned),
+        };
+        if profile.username.is_none() && profile.first_name.is_none() {
+            return Ok(());
+        }
+        let mut store = self.store.write().await;
+        if store.profiles.get(&user_id) == Some(&profile) {
+            return Ok(());
+        }
+        store.profiles.insert(user_id, profile);
+        self.persist(&store).await?;
+        Ok(())
+    }
+
+    /// 返回用户展示标签；有资料时附带用户名与姓名。
+    pub async fn display_label(&self, user_id: i64) -> String {
+        let store = self.store.read().await;
+        match store.profiles.get(&user_id) {
+            Some(profile) => profile.label(user_id),
+            None => user_id.to_string(),
+        }
+    }
+
     pub async fn revoke(&self, user_id: i64) -> Result<bool> {
         let mut store = self.store.write().await;
         let removed = store.users.remove(&user_id).is_some();
@@ -273,6 +355,30 @@ mod tests {
         assert_eq!(human_duration(3600), "1 小时");
         assert_eq!(human_duration(172800), "2 天");
         assert_eq!(human_duration(0), "已过期");
+    }
+
+    #[tokio::test]
+    async fn extend_accumulates_and_keeps_permanent() {
+        let dir = std::env::temp_dir().join(format!("fsb-extend-test-{}", now_sec()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("auth.json");
+        let empty = std::collections::HashSet::new();
+        let control = super::AuthControl::open(path, &empty, &empty)
+            .await
+            .unwrap();
+        // 首次追加即从现在开始计时
+        let first = control.extend(7001, 3600).await.unwrap();
+        assert!(matches!(first, Grant::ExpiresAt(_)));
+        // 再次追加应在原到期时间上累加
+        let second = control.extend(7001, 3600).await.unwrap();
+        match (first, second) {
+            (Grant::ExpiresAt(a), Grant::ExpiresAt(b)) => assert_eq!(b - a, 3600),
+            _ => panic!("应为限时授权"),
+        }
+        // 永久授权追加后仍为永久
+        control.authorize(7002, None).await.unwrap();
+        assert_eq!(control.extend(7002, 3600).await.unwrap(), Grant::Permanent);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

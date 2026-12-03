@@ -383,6 +383,119 @@ async fn process_callback(
         return Ok(());
     }
 
+    // 管理员：用户授权详情
+    if let Some(id) = action.strip_prefix("user:") {
+        match id.parse::<i64>() {
+            Ok(user_id) => {
+                let (text, markup) = user_detail_panel(state, user_id).await;
+                edit_panel(http, state, &callback, text, markup).await?;
+            }
+            Err(_) => {
+                answer_callback(http, state, &callback.id, "用户 ID 无效", true).await?;
+            }
+        }
+        return Ok(());
+    }
+
+    // 管理员：为指定用户追加时长
+    if let Some(rest) = action.strip_prefix("extend:") {
+        let mut parts = rest.split(':');
+        let user_id = parts.next().and_then(|v| v.parse::<i64>().ok());
+        let seconds = parts.next().and_then(|v| v.parse::<i64>().ok());
+        if let (Some(user_id), Some(seconds)) = (user_id, seconds) {
+            match state.auth.extend(user_id, seconds).await {
+                Ok(grant) => {
+                    answer_callback(
+                        http,
+                        state,
+                        &callback.id,
+                        &format!("已延长至 {}", grant.label()),
+                        false,
+                    )
+                    .await?;
+                    let (text, markup) = user_detail_panel(state, user_id).await;
+                    edit_panel(http, state, &callback, text, markup).await?;
+                }
+                Err(error) => {
+                    answer_callback(
+                        http,
+                        state,
+                        &callback.id,
+                        &format!("延长失败：{error}"),
+                        true,
+                    )
+                    .await?;
+                }
+            }
+        } else {
+            answer_callback(http, state, &callback.id, "参数无效", true).await?;
+        }
+        return Ok(());
+    }
+
+    // 管理员：设为永久授权
+    if let Some(id) = action.strip_prefix("forever:") {
+        if let Ok(user_id) = id.parse::<i64>() {
+            match state.auth.authorize(user_id, None).await {
+                Ok(_) => {
+                    answer_callback(http, state, &callback.id, "已设为永久授权", false).await?;
+                    let (text, markup) = user_detail_panel(state, user_id).await;
+                    edit_panel(http, state, &callback, text, markup).await?;
+                }
+                Err(error) => {
+                    answer_callback(
+                        http,
+                        state,
+                        &callback.id,
+                        &format!("操作失败：{error}"),
+                        true,
+                    )
+                    .await?;
+                }
+            }
+        } else {
+            answer_callback(http, state, &callback.id, "用户 ID 无效", true).await?;
+        }
+        return Ok(());
+    }
+
+    // 管理员：删除指定用户授权
+    if let Some(id) = action.strip_prefix("remove:") {
+        if let Ok(user_id) = id.parse::<i64>() {
+            match state.auth.revoke(user_id).await {
+                Ok(removed) => {
+                    answer_callback(
+                        http,
+                        state,
+                        &callback.id,
+                        if removed {
+                            "已删除授权"
+                        } else {
+                            "该用户本无授权"
+                        },
+                        false,
+                    )
+                    .await?;
+                    let (text, markup) = auth_list_panel(state).await;
+                    edit_panel(http, state, &callback, text, markup).await?;
+                }
+                Err(error) => {
+                    answer_callback(
+                        http,
+                        state,
+                        &callback.id,
+                        &format!("删除失败：{error}"),
+                        true,
+                    )
+                    .await?;
+                }
+            }
+        } else {
+            answer_callback(http, state, &callback.id, "用户 ID 无效", true).await?;
+        }
+        return Ok(());
+    }
+
     // 管理员：白名单开关（即时生效）
     if action == "whitelist:toggle" {
         let enabled = state.auth.toggle_whitelist().await?;
@@ -655,13 +768,12 @@ async fn auth_panel(state: &AppState) -> (String, serde_json::Value) {
     };
     let count = state.auth.count().await;
     let text = format!(
-        "<b>用户授权</b>\n\n授权模式：{}\n有效授权：{} 人\n\n授权与取消通过按钮发起，随后发送用户 ID 完成。",
+        "<b>用户授权</b>\n\n授权模式：{}\n有效授权：{} 人\n\n新增授权需发送一次用户 ID；加时长与删除授权可直接在列表中点击完成。",
         mode, count
     );
     let markup = serde_json::json!({"inline_keyboard": [
-        [nav_button("授权用户", "admin:input:authorize"), nav_button("取消授权", "admin:input:revoke")],
-        [nav_button("授权列表", "admin:auth:list"),
-         nav_button(&format!("白名单 {}", if state.auth.whitelist_mode().await { "关闭" } else { "开启" }), "admin:whitelist:toggle")],
+        [nav_button("新增授权", "admin:input:authorize"), nav_button("授权列表", "admin:auth:list")],
+        [nav_button("白名单开关", "admin:whitelist:toggle")],
         [nav_button("返回管理面板", "admin:menu:admin"), nav_button("关闭", "admin:close")],
     ]});
     (text, markup)
@@ -674,18 +786,66 @@ async fn auth_list_panel(state: &AppState) -> (String, serde_json::Value) {
     } else {
         "开放模式"
     };
-    let mut lines = vec![format!(
-        "<b>授权列表</b>\n\n模式：{}　共 {} 人",
+    let text = format!(
+        "<b>授权列表</b>\n\n模式：{}　共 {} 人\n\n点击用户进入详情，可快速加时长或删除授权。",
         mode,
         grants.len()
-    )];
-    for (id, grant) in grants {
-        lines.push(format!("• {id} - {}", grant.label()));
+    );
+    let mut rows: Vec<serde_json::Value> = Vec::new();
+    for (id, grant) in &grants {
+        let label = state.auth.display_label(*id).await;
+        rows.push(serde_json::json!([nav_button(
+            &format!("{label} · {}", grant.label()),
+            &format!("admin:user:{id}")
+        )]));
     }
+    rows.push(serde_json::json!([
+        nav_button("返回用户授权", "admin:menu:auth"),
+        nav_button("关闭", "admin:close"),
+    ]));
+    (text, serde_json::json!({"inline_keyboard": rows}))
+}
+
+/// 单个用户的授权详情：展示身份信息与剩余时长，并提供加时与删除按钮。
+async fn user_detail_panel(state: &AppState, user_id: i64) -> (String, serde_json::Value) {
+    let label = state.auth.display_label(user_id).await;
+    let grant = state
+        .auth
+        .grant_label(user_id)
+        .await
+        .unwrap_or_else(|| "未授权".to_owned());
+    let role = if state.config.admin_ids.contains(&user_id) {
+        "管理员"
+    } else if state.auth.is_authorized(user_id).await {
+        "授权用户"
+    } else {
+        "普通用户"
+    };
+    let text = format!(
+        "<b>用户详情</b>\n\n用户：{}\n用户 ID：<code>{}</code>\n身份：{}\n授权状态：{}",
+        escape_html(&label),
+        user_id,
+        role,
+        grant
+    );
+    let base = format!("admin:extend:{user_id}:");
     let markup = serde_json::json!({"inline_keyboard": [
-        [nav_button("返回用户授权", "admin:menu:auth"), nav_button("关闭", "admin:close")],
+        [
+            nav_button("+1 小时", &format!("{base}3600")),
+            nav_button("+1 天", &format!("{base}86400")),
+        ],
+        [
+            nav_button("+7 天", &format!("{base}604800")),
+            nav_button("+30 天", &format!("{base}2592000")),
+        ],
+        [nav_button("永久授权", &format!("admin:forever:{user_id}"))],
+        [nav_button("删除授权", &format!("admin:remove:{user_id}"))],
+        [
+            nav_button("返回授权列表", "admin:auth:list"),
+            nav_button("关闭", "admin:close"),
+        ],
     ]});
-    (lines.join("\n"), markup)
+    (text, markup)
 }
 
 // ==================== 通用发送/编辑辅助 ====================
@@ -824,6 +984,18 @@ async fn process_message(
         if handle_pending_input(http, state, message, owner_id).await? {
             return Ok(());
         }
+    }
+
+    // 记录用户展示信息，便于在授权列表中按用户名与姓名辨识
+    if let Some(from) = message.from.as_ref() {
+        let _ = state
+            .auth
+            .remember_profile(
+                owner_id,
+                from.username.as_deref(),
+                from.first_name.as_deref(),
+            )
+            .await;
     }
 
     // 授权检查：管理员始终放行，其余用户在白名单模式下需已授权
