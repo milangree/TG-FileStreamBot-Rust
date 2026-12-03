@@ -205,6 +205,54 @@ auto_tune() {
   info "已根据 ${cpus} 个 CPU、约 ${memory_gib} GiB 内存设置并发数为 $concurrency；调整在重启后生效。"
 }
 
+show_logs() {
+  local runtime old_trap
+  runtime="$(select_runtime)"
+  case "$runtime" in
+    docker)
+      info "实时日志（Ctrl+C 返回菜单）"
+      old_trap="$(trap -p INT || true)"
+      trap ':' INT
+      (cd "$INSTALL_DIR" && docker compose logs -f --tail=200) || true
+      eval "${old_trap:-trap - INT}"
+      ;;
+    systemd)
+      info "实时日志（Ctrl+C 返回菜单）"
+      old_trap="$(trap -p INT || true)"
+      trap ':' INT
+      journalctl -u "$SERVICE_NAME" -f -n 200 --no-pager || true
+      eval "${old_trap:-trap - INT}"
+      ;;
+    *) fail "尚未安装机器人服务，无法查看日志。" ;;
+  esac
+}
+
+edit_config() {
+  need_root || return $?
+  ensure_config
+  local editor_cmd="${EDITOR:-}"
+  if [[ -z "$editor_cmd" ]]; then
+    if command -v nano >/dev/null 2>&1; then
+      editor_cmd=nano
+    elif command -v vi >/dev/null 2>&1; then
+      editor_cmd=vi
+    else
+      fail "未找到 nano/vi，请设置 EDITOR 环境变量后重试。"
+      return 1
+    fi
+  fi
+  "$editor_cmd" "$CONFIG_FILE"
+  chmod 600 "$CONFIG_FILE"
+  info "配置已保存：$CONFIG_FILE"
+  local answer
+  read -r -p "是否立即重启使配置生效？[y/N] " answer
+  if [[ "$answer" =~ ^[Yy]$ ]]; then
+    service_action restart
+  else
+    echo "稍后可在菜单选择“重启服务”（3）使配置生效。"
+  fi
+}
+
 uninstall() {
   need_root || return $?
   local runtime
@@ -236,11 +284,13 @@ TG-FileStreamBot 安装与运维
   6) 停止服务
   7) 启动服务
   8) 更新到 GitHub 最新版本
-  9) 根据设备配置自动调优
- 10) 卸载服务
+  9) 查看实时日志
+ 10) 修改配置
+ 11) 根据设备配置自动调优
+ 12) 卸载服务
   0) 退出
 EOF
-    read -r -p "请选择操作 [0-10]：" choice
+    read -r -p "请选择操作 [0-12]：" choice
     case "$choice" in
       1) install_docker ;;
       2) install_binary ;;
@@ -250,8 +300,10 @@ EOF
       6) service_action stop ;;
       7) service_action start ;;
       8) update_installation ;;
-      9) auto_tune ;;
-     10) uninstall ;;
+      9) show_logs ;;
+     10) edit_config ;;
+     11) auto_tune ;;
+     12) uninstall ;;
       0) exit 0 ;;
       *) echo "选项无效，请重试。" ;;
     esac

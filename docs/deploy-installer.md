@@ -24,8 +24,10 @@ sudo ./install.sh
 | 6 | 停止（`compose stop` / `systemctl stop`） |
 | 7 | 启动（`compose start` / `systemctl start`） |
 | 8 | 更新：Docker 模式 `compose pull && up -d`；systemd 模式下载最新二进制并替换 |
-| 9 | 按 CPU 与内存写入 `STREAM_CONCURRENCY`（`CPU 核数 × 2`，上限 32，再受内存 GiB × 2 限制），重启后生效 |
-| 10 | 卸载：停止并移除服务或 compose，随后询问是否保留配置与 `data/` |
+| 9 | 查看实时日志：Docker 模式 `docker compose logs -f --tail=200`，systemd 模式 `journalctl -u tg-filestreambot -f -n 200`；按 Ctrl+C 返回菜单 |
+| 10 | 修改配置：用 `$EDITOR`（未设置时回退 `nano`/`vi`）打开 `/opt/tg-filestreambot/fsb.env`，保存后询问是否立即重启 |
+| 11 | 按 CPU 与内存写入 `STREAM_CONCURRENCY`（`CPU 核数 × 2`，上限 32，再受内存 GiB × 2 限制），重启后生效 |
+| 12 | 卸载：停止并移除服务或 compose，随后询问是否保留配置与 `data/` |
 
 ## 首次安装后的必做步骤
 

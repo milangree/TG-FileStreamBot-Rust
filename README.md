@@ -101,7 +101,7 @@ chmod +x install.sh
 sudo ./install.sh
 ```
 
-脚本菜单提供云包或 Linux 二进制/systemd 安装、重启、暂停/恢复、停止/启动、更新、按 CPU 和内存自动设置流并发、卸载。安装前会在 `/opt/tg-filestreambot/fsb.env` 生成配置模板；首次启动前请填入 Telegram 凭据和 `ADMIN_IDS`。卸载时可选择保留或删除配置与数据。
+脚本菜单提供云包或 Linux 二进制/systemd 安装、重启、暂停/恢复、停止/启动、更新、查看实时日志、修改配置、按 CPU 和内存自动设置流并发、卸载。安装前会在 `/opt/tg-filestreambot/fsb.env` 生成配置模板；首次启动前请填入 Telegram 凭据和 `ADMIN_IDS`。菜单第 9 项实时查看容器或 systemd 日志，第 10 项直接编辑 `fsb.env` 并在保存后询问是否重启。卸载时可选择保留或删除配置与数据。
 
 ## 从 Go 版本迁移
 
