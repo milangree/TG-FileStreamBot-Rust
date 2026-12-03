@@ -130,7 +130,7 @@ sudo ./install.sh
 
 ## GitHub 自动构建与发布
 
-工作流位于 `.github/workflows/`：`main` 或 `master` 上涉及 Cargo 配置、`src/`、Docker 部署、环境模板、安装脚本或工作流本身的推送，以及 Pull Request，会自动检查 Rust 格式、运行测试并编译发布版本。仅修改 README 与 `docs/` 不会触发 CI。推送形如 `v0.0.7` 的版本标签后，会自动创建 GitHub Release，并构建以下 Linux GNU 二进制包：
+工作流位于 `.github/workflows/`：`main` 或 `master` 上涉及 Cargo 配置、`src/`、Docker 部署、环境模板、安装脚本或工作流本身的推送，以及 Pull Request，会自动检查 Rust 格式、运行测试并编译发布版本。仅修改 README 与 `docs/` 不会触发 CI。推送形如 `v0.0.8` 的版本标签后，会自动创建 GitHub Release，并构建以下 Linux GNU 二进制包：
 
 - `linux-amd64`（x86_64）
 - `linux-arm64`（aarch64）
@@ -138,7 +138,7 @@ sudo ./install.sh
 文件名使用简化的发行包标签：`linux-amd64` 底层对应 Rust target `x86_64-unknown-linux-gnu`，`linux-arm64` 对应 `aarch64-unknown-linux-gnu`。每个压缩包包含可执行文件、本说明、`docs/` 部署文档、许可证和 `env.example`，同时提供 `.sha256` 校验文件。下载后：
 
 ```sh
-VERSION=v0.0.7
+VERSION=v0.0.8
 sha256sum -c tg-filestreambot-$VERSION-linux-amd64.tar.gz.sha256
 tar -xzf tg-filestreambot-$VERSION-linux-amd64.tar.gz
 ```
@@ -150,7 +150,7 @@ Linux 二进制在 Ubuntu 24.04 上构建，要求 glibc 2.39+，并需要系统
 <https://github.com/users/milangree/packages/container/tg-filestreambot-rust>
 
 ```sh
-docker pull ghcr.io/milangree/tg-filestreambot-rust:v0.0.7
+docker pull ghcr.io/milangree/tg-filestreambot-rust:v0.0.8
 ```
 
 仓库中的 `docker-compose.yml` 已默认引用云包 `ghcr.io/milangree/tg-filestreambot-rust:latest`，`docker compose pull && docker compose up -d` 即可运行。需要本地构建时使用 `docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build`。如需免登录拉取，请打开云包页面将可见性改为 Public。
@@ -158,6 +158,6 @@ docker pull ghcr.io/milangree/tg-filestreambot-rust:v0.0.7
 创建并推送版本标签：
 
 ```sh
-git tag v0.0.7
-git push origin v0.0.7
+git tag v0.0.8
+git push origin v0.0.8
 ```
