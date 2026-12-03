@@ -308,7 +308,9 @@ async fn process_callback(
 ) -> Result<()> {
     let user_id = callback.from.id;
     let role = role_of(state, user_id).await;
-    let action = callback.data.as_deref().unwrap_or_default();
+    let raw = callback.data.as_deref().unwrap_or_default();
+    // 所有内联按钮的 callback_data 都以 admin: 开头，统一剥离后交给下游处理
+    let action = strip_action_prefix(raw);
 
     // 通用操作：无权限要求
     if action == "noop" {
@@ -692,6 +694,11 @@ fn nav_button(text: &str, action: &str) -> serde_json::Value {
     serde_json::json!({"text": text, "callback_data": action})
 }
 
+/// 剥离内联按钮 callback_data 的统一前缀。
+fn strip_action_prefix(raw: &str) -> &str {
+    raw.strip_prefix("admin:").unwrap_or(raw)
+}
+
 fn on_off(enabled: bool) -> &'static str {
     if enabled { "开启" } else { "关闭" }
 }
@@ -707,6 +714,7 @@ async fn edit_panel(
     text: String,
     markup: serde_json::Value,
 ) -> Result<()> {
+    // 用户侧操作失败（回调过期、消息内容未变化、消息已删除）不应中断整体处理
     answer_callback(http, state, &callback.id, "已更新", false).await?;
     if let Some(message) = &callback.message {
         let payload = serde_json::json!({
@@ -716,7 +724,11 @@ async fn edit_panel(
             "parse_mode": "HTML",
             "reply_markup": markup,
         });
-        bot_api_call::<SentMessage>(http, &state.config, "editMessageText", &payload).await?;
+        if let Err(error) =
+            bot_api_call::<SentMessage>(http, &state.config, "editMessageText", &payload).await
+        {
+            warn!(%error, "编辑面板消息失败（可能已删除或未变化）");
+        }
     }
     Ok(())
 }
@@ -728,7 +740,9 @@ async fn delete_message(
     message_id: i32,
 ) -> Result<()> {
     let payload = serde_json::json!({"chat_id": chat_id, "message_id": message_id});
-    bot_api_call::<bool>(http, &state.config, "deleteMessage", &payload).await?;
+    if let Err(error) = bot_api_call::<bool>(http, &state.config, "deleteMessage", &payload).await {
+        warn!(%error, "删除面板消息失败（可能已删除）");
+    }
     Ok(())
 }
 
@@ -742,7 +756,12 @@ async fn answer_callback(
     let payload = serde_json::json!({
         "callback_query_id": callback_id, "text": text, "show_alert": show_alert,
     });
-    bot_api_call::<bool>(http, &state.config, "answerCallbackQuery", &payload).await?;
+    // 回调有效期约 10 秒，过期应答会失败；此类用户侧失败不影响主流程
+    if let Err(error) =
+        bot_api_call::<bool>(http, &state.config, "answerCallbackQuery", &payload).await
+    {
+        warn!(%error, "应答回调查询失败（可能已过期）");
+    }
     Ok(())
 }
 
@@ -1077,7 +1096,7 @@ fn human_size(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{human_size, parse_duration};
+    use super::{human_size, parse_duration, strip_action_prefix};
 
     #[test]
     fn formats_human_sizes() {
@@ -1085,6 +1104,18 @@ mod tests {
         assert_eq!(human_size(1023), "1023 B");
         assert_eq!(human_size(1024), "1.00 KB");
         assert_eq!(human_size(1712778239), "1.60 GB");
+    }
+
+    #[test]
+    fn strips_action_prefix() {
+        assert_eq!(strip_action_prefix("admin:pause"), "pause");
+        assert_eq!(
+            strip_action_prefix("admin:menu:performance"),
+            "menu:performance"
+        );
+        assert_eq!(strip_action_prefix("admin:type:video"), "type:video");
+        // 无前缀的旧数据保持原样，便于兼容
+        assert_eq!(strip_action_prefix("pause"), "pause");
     }
 
     #[test]
