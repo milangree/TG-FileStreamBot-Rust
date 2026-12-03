@@ -178,6 +178,17 @@ async fn process_callback(
         answer_callback(http, state, &callback.id, "这是当前参数值", false).await?;
         return Ok(());
     }
+    if action == "close" {
+        answer_callback(http, state, &callback.id, "已关闭管理面板", false).await?;
+        if let Some(message) = callback.message {
+            let payload = serde_json::json!({
+                "chat_id": message.chat.id,
+                "message_id": message.message_id,
+            });
+            bot_api_call::<bool>(http, &state.config, "deleteMessage", &payload).await?;
+        }
+        return Ok(());
+    }
     // 授权与文件类型子菜单：不写入 AdminSettings，直接刷新面板
     if matches!(action, "authhelp" | "authlist" | "authback" | "types") {
         let settings = state.admin.snapshot().await;
@@ -317,7 +328,7 @@ fn admin_keyboard(settings: &AdminSettings) -> serde_json::Value {
         [button("－".into(), "retry:-"), button(format!("重试 {}", settings.stream_max_retries), "noop"), button("＋".into(), "retry:+")],
         [button("自动调优".into(), "tune"), button("恢复默认".into(), "reset")],
         [button("用户授权".into(), "authhelp"), button("授权列表".into(), "authlist")],
-        [button("接收类型开关".into(), "types")],
+        [button("接收类型开关".into(), "types"), button("❌ 关闭".into(), "close")],
     ]})
 }
 
@@ -349,10 +360,10 @@ fn file_type_keyboard(settings: &AdminSettings) -> serde_json::Value {
             )
         })
         .collect();
-    rows.push(serde_json::json!([button(
-        "⬅️ 返回主菜单".into(),
-        "authback"
-    )]));
+    rows.push(serde_json::json!([
+        button("返回主菜单".into(), "authback"),
+        button("❌ 关闭".into(), "close"),
+    ]));
     serde_json::json!({"inline_keyboard": rows})
 }
 
