@@ -13,7 +13,7 @@ use grammers_session::types::{PeerId, PeerRef};
 use std::{
     io,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -213,7 +213,7 @@ async fn serve(
         return response;
     }
 
-    let permit = match acquire_stream_permit(&state, attachment).await {
+    let permit = match acquire_stream_permit(&state.stream_active, settings.stream_concurrency) {
         Some(permit) => permit,
         None => return empty(StatusCode::SERVICE_UNAVAILABLE),
     };
@@ -228,7 +228,7 @@ async fn serve(
                 warn!(token = %entry.token, %error, "Bot API 下载失败，回退到 MTProto");
             }
         }
-        match acquire_stream_permit(&state, attachment).await {
+        match acquire_stream_permit(&state.stream_active, settings.stream_concurrency) {
             Some(permit) => permit,
             None => return empty(StatusCode::SERVICE_UNAVAILABLE),
         }
@@ -258,10 +258,10 @@ async fn serve(
         let mut offset = start;
         let mut retries = 0usize;
         let mut repaired = false;
-        let mut cached_media: Option<Media> = None;
+        let mut cached_media: Option<Arc<Media>> = None;
         while offset <= end {
-            let media = if let Some(media) = cached_media.clone() {
-                media
+            let media = if let Some(media) = cached_media.as_ref() {
+                Arc::clone(media)
             } else {
                 let result = timeout(
                     stream_timeout,
@@ -270,7 +270,8 @@ async fn serve(
                 match result {
                     Ok(Ok(media)) => {
                         retries = 0;
-                        cached_media = Some(media.clone());
+                        let media = Arc::new(media);
+                        cached_media = Some(Arc::clone(&media));
                         media
                     }
                     Ok(Err(error)) => {
@@ -319,8 +320,8 @@ async fn serve(
                     }
                 }
             };
-            let downloadable = match media {
-                Media::Document(_) | Media::Photo(_) | Media::Sticker(_) => media,
+            let downloadable = match media.as_ref() {
+                Media::Document(_) | Media::Photo(_) | Media::Sticker(_) => media.as_ref(),
                 _ => {
                     let reason = "归档消息中没有可下载的媒体";
                     error!(token = %entry.token, worker = %worker_label, message_id = read_message_id, reason, "流式读取终止");
@@ -332,7 +333,7 @@ async fn serve(
             let aligned = (offset / chunk_size as u64) * chunk_size as u64;
             let skip_chunks = (aligned / chunk_size as u64) as i32;
             let discard = (offset - aligned) as usize;
-            let mut iter = client.iter_download(&downloadable)
+            let mut iter = client.iter_download(downloadable)
                 .chunk_size(chunk_size as i32)
                 .skip_chunks(skip_chunks);
             let mut first = true;
@@ -509,18 +510,37 @@ fn content_disposition(kind: &str, filename: &str) -> String {
 
 const BOT_API_MAX: u64 = 20 * 1024 * 1024;
 
-async fn acquire_stream_permit(state: &AppState, attachment: bool) -> Option<StreamPermit> {
-    let _gate = state.stream_gate.lock().await;
-    let latest = state.admin.snapshot().await;
-    if latest.paused
-        || (attachment && !latest.download_enabled)
-        || (!attachment && !latest.stream_enabled)
-        || state.stream_active.load(Ordering::Acquire) >= latest.stream_concurrency.max(1)
-    {
-        return None;
+static HTTP_CLIENT: OnceLock<Result<reqwest::Client, reqwest::Error>> = OnceLock::new();
+
+fn shared_http_client() -> anyhow::Result<&'static reqwest::Client> {
+    HTTP_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(60))
+                .build()
+        })
+        .as_ref()
+        .map_err(|error| anyhow::anyhow!("初始化 HTTP 客户端失败：{error}"))
+}
+
+fn acquire_stream_permit(
+    active: &Arc<AtomicUsize>,
+    configured_limit: usize,
+) -> Option<StreamPermit> {
+    let limit = configured_limit.max(1);
+    loop {
+        let current = active.load(Ordering::Acquire);
+        if current >= limit {
+            return None;
+        }
+        if active
+            .compare_exchange_weak(current, current + 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return Some(StreamPermit(Arc::clone(active)));
+        }
+        std::hint::spin_loop();
     }
-    state.stream_active.fetch_add(1, Ordering::AcqRel);
-    Some(StreamPermit(state.stream_active.clone()))
 }
 
 /// 通过 Bot API 的 getFile + HTTP Range 拉取小文件，兼容旧索引中的 file_id。
@@ -537,9 +557,7 @@ async fn serve_via_bot_api(
         "https://api.telegram.org/bot{}/getFile",
         state.config.bot_token
     );
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .build()?;
+    let client = shared_http_client()?;
     let response: serde_json::Value = client
         .post(&api)
         .json(&serde_json::json!({"file_id": entry.file_id}))
@@ -652,7 +670,14 @@ async fn notify_owner(state: &AppState, entry: &FileEntry, reason: &str) {
         "text": text,
         "disable_web_page_preview": true,
     });
-    match reqwest::Client::new().post(url).json(&payload).send().await {
+    let client = match shared_http_client() {
+        Ok(client) => client,
+        Err(error) => {
+            warn!(%error, "初始化失败通知 HTTP 客户端失败");
+            return;
+        }
+    };
+    match client.post(url).json(&payload).send().await {
         Ok(response) if !response.status().is_success() => {
             warn!(status = %response.status(), "发送失败通知到 Telegram 返回非成功状态");
         }

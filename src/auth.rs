@@ -63,6 +63,8 @@ impl Grant {
 pub struct AuthControl {
     path: PathBuf,
     store: Arc<RwLock<AuthStore>>,
+    // Serializes snapshots so concurrent updates cannot overwrite newer JSON with stale data.
+    persist_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -151,6 +153,7 @@ impl AuthControl {
         let control = Self {
             path,
             store: Arc::new(RwLock::new(store)),
+            persist_lock: Arc::new(tokio::sync::Mutex::new(())),
         };
         if changed {
             let snapshot = control.store.read().await.clone();
@@ -205,7 +208,6 @@ impl AuthControl {
 
     /// 授权用户；seconds 为 None 表示永久
     pub async fn authorize(&self, user_id: i64, seconds: Option<i64>) -> Result<Grant> {
-        let mut store = self.store.write().await;
         let grant = match seconds {
             None => Grant::Permanent,
             Some(secs) => Grant::ExpiresAt(now_sec() + secs),
@@ -214,32 +216,42 @@ impl AuthControl {
             Grant::Permanent => None,
             Grant::ExpiresAt(ts) => Some(ts),
         };
-        store.users.insert(user_id, stored);
-        self.persist(&store).await?;
+        let _persist_guard = self.persist_lock.lock().await;
+        {
+            let mut store = self.store.write().await;
+            store.users.insert(user_id, stored);
+        }
+        let snapshot = self.store.read().await.clone();
+        self.persist(&snapshot).await?;
         Ok(grant)
     }
 
     /// 在现有授权基础上追加时长；永久授权保持不变，未授权用户按 now + seconds 起算。
     pub async fn extend(&self, user_id: i64, seconds: i64) -> Result<Grant> {
-        let mut store = self.store.write().await;
-        let existing = store.users.get(&user_id).copied();
-        let grant = match existing {
-            // 永久授权无需延长
-            Some(None) => Grant::Permanent,
-            // 限时授权：从当前到期时间或当前时刻向后顺延
-            Some(Some(expires_at)) => {
-                let base = expires_at.max(now_sec());
-                Grant::ExpiresAt(base + seconds)
-            }
-            // 未授权：从现在开始计时
-            None => Grant::ExpiresAt(now_sec() + seconds),
+        let _persist_guard = self.persist_lock.lock().await;
+        let grant = {
+            let mut store = self.store.write().await;
+            let existing = store.users.get(&user_id).copied();
+            let grant = match existing {
+                // 永久授权无需延长
+                Some(None) => Grant::Permanent,
+                // 限时授权：从当前到期时间或当前时刻向后顺延
+                Some(Some(expires_at)) => {
+                    let base = expires_at.max(now_sec());
+                    Grant::ExpiresAt(base + seconds)
+                }
+                // 未授权：从现在开始计时
+                None => Grant::ExpiresAt(now_sec() + seconds),
+            };
+            let stored = match grant {
+                Grant::Permanent => None,
+                Grant::ExpiresAt(ts) => Some(ts),
+            };
+            store.users.insert(user_id, stored);
+            grant
         };
-        let stored = match grant {
-            Grant::Permanent => None,
-            Grant::ExpiresAt(ts) => Some(ts),
-        };
-        store.users.insert(user_id, stored);
-        self.persist(&store).await?;
+        let snapshot = self.store.read().await.clone();
+        self.persist(&snapshot).await?;
         Ok(grant)
     }
 
@@ -257,12 +269,20 @@ impl AuthControl {
         if profile.username.is_none() && profile.first_name.is_none() {
             return Ok(());
         }
-        let mut store = self.store.write().await;
-        if store.profiles.get(&user_id) == Some(&profile) {
-            return Ok(());
+        let _persist_guard = self.persist_lock.lock().await;
+        let changed = {
+            let mut store = self.store.write().await;
+            if store.profiles.get(&user_id) == Some(&profile) {
+                false
+            } else {
+                store.profiles.insert(user_id, profile);
+                true
+            }
+        };
+        if changed {
+            let snapshot = self.store.read().await.clone();
+            self.persist(&snapshot).await?;
         }
-        store.profiles.insert(user_id, profile);
-        self.persist(&store).await?;
         Ok(())
     }
 
@@ -276,19 +296,24 @@ impl AuthControl {
     }
 
     pub async fn revoke(&self, user_id: i64) -> Result<bool> {
-        let mut store = self.store.write().await;
-        let removed = store.users.remove(&user_id).is_some();
+        let _persist_guard = self.persist_lock.lock().await;
+        let removed = self.store.write().await.users.remove(&user_id).is_some();
         if removed {
-            self.persist(&store).await?;
+            let snapshot = self.store.read().await.clone();
+            self.persist(&snapshot).await?;
         }
         Ok(removed)
     }
 
     pub async fn toggle_whitelist(&self) -> Result<bool> {
-        let mut store = self.store.write().await;
-        store.whitelist_mode = !store.whitelist_mode;
-        let enabled = store.whitelist_mode;
-        self.persist(&store).await?;
+        let _persist_guard = self.persist_lock.lock().await;
+        let enabled = {
+            let mut store = self.store.write().await;
+            store.whitelist_mode = !store.whitelist_mode;
+            store.whitelist_mode
+        };
+        let snapshot = self.store.read().await.clone();
+        self.persist(&snapshot).await?;
         Ok(enabled)
     }
 

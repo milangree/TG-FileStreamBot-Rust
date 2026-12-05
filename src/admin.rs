@@ -55,6 +55,8 @@ pub struct AdminControl {
     path: PathBuf,
     source: &'static str,
     settings: Arc<RwLock<AdminSettings>>,
+    // Serializes read-modify-persist updates without holding the settings lock over file I/O.
+    persist_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -165,6 +167,7 @@ impl AdminControl {
             path: path.clone(),
             source,
             settings: Arc::new(RwLock::new(settings.clone())),
+            persist_lock: Arc::new(tokio::sync::Mutex::new(())),
         };
         if source == "environment_defaults" {
             control.persist(&settings).await?;
@@ -183,8 +186,9 @@ impl AdminControl {
     }
 
     pub async fn update(&self, action: &str) -> Result<AdminSettings> {
-        let mut current = self.settings.write().await;
-        let mut next = current.clone();
+        // Serialize read-modify-write cycles, while releasing the settings lock during disk I/O.
+        let _persist_guard = self.persist_lock.lock().await;
+        let mut next = self.settings.read().await.clone();
         match action {
             "pause" => next.paused = !next.paused,
             "uploads" => next.accepting_uploads = !next.accepting_uploads,
@@ -238,7 +242,7 @@ impl AdminControl {
             }
         }
         self.persist(&next).await?;
-        *current = next.clone();
+        *self.settings.write().await = next.clone();
         Ok(next)
     }
 
@@ -309,6 +313,30 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(control.snapshot().await.stream_chunk_size_bytes, 512 * 1024);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn concurrent_updates_keep_every_read_modify_write() {
+        let path = temp_path("concurrent");
+        let control = AdminControl::open(path.clone(), AdminSettings::default())
+            .await
+            .unwrap();
+        let mut tasks = Vec::new();
+        for _ in 0..12 {
+            let control = control.clone();
+            tasks.push(tokio::spawn(async move {
+                control.update("concurrency:+").await.unwrap();
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        assert_eq!(control.snapshot().await.stream_concurrency, 16);
+        let reopened = AdminControl::open(path.clone(), AdminSettings::default())
+            .await
+            .unwrap();
+        assert_eq!(reopened.snapshot().await.stream_concurrency, 16);
         let _ = std::fs::remove_file(path);
     }
 }

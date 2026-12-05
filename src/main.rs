@@ -40,7 +40,6 @@ pub struct AppState {
     pub admin: AdminControl,
     pub auth: AuthControl,
     pub download_bots: DownloadBotPool,
-    pub stream_gate: Arc<tokio::sync::Mutex<()>>,
     pub stream_active: Arc<AtomicUsize>,
     pub pending: Arc<RwLock<HashMap<i64, PendingInput>>>,
 }
@@ -166,7 +165,6 @@ async fn main() -> Result<()> {
     )
     .await?;
     let state = AppState {
-        stream_gate: Arc::new(tokio::sync::Mutex::new(())),
         stream_active: Arc::new(AtomicUsize::new(0)),
         config: config.clone(),
         client: client.clone(),
