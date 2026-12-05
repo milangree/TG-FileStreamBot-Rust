@@ -14,7 +14,7 @@ use grammers_session::{
     storages::SqliteSession,
     types::{PeerId, PeerKind, PeerRef},
 };
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::RwLock;
 use tracing::{info, warn};
 
 use crate::store::FileEntry;
@@ -23,8 +23,6 @@ use crate::store::FileEntry;
 pub struct DownloadBotPool {
     workers: Arc<Vec<Arc<DownloadWorker>>>,
     next: Arc<AtomicUsize>,
-    // Protect the short selection + reservation section. It is never held during a download.
-    reservation: Arc<Mutex<()>>,
 }
 
 pub struct DownloadWorker {
@@ -107,7 +105,6 @@ impl DownloadBotPool {
         Ok(Self {
             workers: Arc::new(workers),
             next: Arc::new(AtomicUsize::new(0)),
-            reservation: Arc::new(Mutex::new(())),
         })
     }
 
@@ -128,7 +125,6 @@ impl DownloadBotPool {
     }
 
     pub async fn acquire(&self, entry: &FileEntry) -> Option<DownloadLease> {
-        let _reservation = self.reservation.lock().await;
         let len = self.workers.len();
         if len == 0 {
             return None;
@@ -143,7 +139,7 @@ impl DownloadBotPool {
             if selected.as_ref().is_none_or(|current| {
                 worker.active.load(Ordering::Acquire) < current.active.load(Ordering::Acquire)
             }) {
-                selected = Some(worker.clone());
+                selected = Some(Arc::clone(worker));
             }
         }
         let selected = selected?;

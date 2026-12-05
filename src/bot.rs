@@ -517,11 +517,7 @@ async fn process_callback(
     }
 
     // 管理员：修改设置项
-    let result = {
-        let _stream_gate = state.stream_gate.lock().await;
-        state.admin.update(action).await
-    };
-    let settings = match result {
+    let settings = match state.admin.update(action).await {
         Ok(settings) => settings,
         Err(error) => {
             answer_callback(

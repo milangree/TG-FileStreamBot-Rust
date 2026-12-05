@@ -1,11 +1,14 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
-use tokio::{fs, sync::RwLock};
+use tokio::{
+    fs,
+    sync::{Mutex, RwLock},
+};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FileEntry {
@@ -28,10 +31,20 @@ pub struct FileEntry {
     pub file_id: String,
 }
 
+#[derive(Default)]
+struct IndexData {
+    entries: HashMap<String, FileEntry>,
+    // Reverse lookup keeps duplicate checks proportional to one file's entries,
+    // rather than scanning the complete index on every upload.
+    by_unique_id: HashMap<String, HashSet<String>>,
+}
+
 #[derive(Clone)]
 pub struct FileIndex {
     path: PathBuf,
-    entries: Arc<RwLock<HashMap<String, FileEntry>>>,
+    data: Arc<RwLock<IndexData>>,
+    // Serialize snapshots so a slower fs write cannot overwrite a newer one.
+    persist: Arc<Mutex<()>>,
 }
 
 impl FileIndex {
@@ -42,7 +55,7 @@ impl FileIndex {
                 .await
                 .with_context(|| format!("创建索引目录失败：{}", parent.display()))?;
         }
-        let entries = match fs::read(&path).await {
+        let entries: HashMap<String, FileEntry> = match fs::read(&path).await {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .with_context(|| format!("解析索引文件失败：{}", path.display()))?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
@@ -50,47 +63,74 @@ impl FileIndex {
                 return Err(error).with_context(|| format!("读取索引文件失败：{}", path.display()));
             }
         };
+        let mut by_unique_id: HashMap<String, HashSet<String>> = HashMap::new();
+        for (token, entry) in &entries {
+            by_unique_id
+                .entry(entry.file_unique_id.clone())
+                .or_default()
+                .insert(token.clone());
+        }
         Ok(Self {
             path,
-            entries: Arc::new(RwLock::new(entries)),
+            data: Arc::new(RwLock::new(IndexData {
+                entries,
+                by_unique_id,
+            })),
+            persist: Arc::new(Mutex::new(())),
         })
     }
 
     pub async fn get(&self, token: &str) -> Option<FileEntry> {
-        self.entries.read().await.get(token).cloned()
+        self.data.read().await.entries.get(token).cloned()
     }
 
     pub async fn insert(&self, entry: FileEntry) -> Result<()> {
-        let mut entries = self.entries.write().await;
-        entries.insert(entry.token.clone(), entry);
-        let bytes = serde_json::to_vec_pretty(&*entries)?;
-        let temporary = self.path.with_extension("json.tmp");
-        fs::write(&temporary, bytes)
-            .await
-            .with_context(|| format!("写入索引文件失败：{}", temporary.display()))?;
-        fs::rename(&temporary, &self.path)
-            .await
-            .with_context(|| format!("替换索引文件失败：{}", self.path.display()))?;
-        Ok(())
+        let _persist = self.persist.lock().await;
+        {
+            let mut data = self.data.write().await;
+            if let Some(previous) = data.entries.insert(entry.token.clone(), entry.clone()) {
+                if let Some(tokens) = data.by_unique_id.get_mut(&previous.file_unique_id) {
+                    tokens.remove(&previous.token);
+                    if tokens.is_empty() {
+                        data.by_unique_id.remove(&previous.file_unique_id);
+                    }
+                }
+            }
+            data.by_unique_id
+                .entry(entry.file_unique_id.clone())
+                .or_default()
+                .insert(entry.token.clone());
+        }
+        // Serialize under a read lock so lookups stay concurrent without cloning the whole index.
+        let bytes = {
+            let data = self.data.read().await;
+            serde_json::to_vec_pretty(&data.entries)?
+        };
+        self.write_bytes(bytes).await
     }
 
     /// 查找同一文件的已有条目；按 Telegram 文件唯一 ID 判定重复。
     /// 优先返回最早的一批（短 token 优先），确保重复上传始终返回第一次生成的链接。
     pub async fn find_duplicate(&self, file_unique_id: &str) -> Option<FileEntry> {
-        let entries = self.entries.read().await;
-        entries
-            .values()
-            .filter(|entry| entry.file_unique_id == file_unique_id)
+        let data = self.data.read().await;
+        data.by_unique_id
+            .get(file_unique_id)
+            .into_iter()
+            .flatten()
+            .filter_map(|token| data.entries.get(token))
             .min_by(|a, b| token_rank(&a.token).cmp(&token_rank(&b.token)))
             .cloned()
     }
 
     /// 列出同一文件（按 Telegram 文件唯一 ID）的全部条目，按首次生成顺序排列。
     pub async fn list_by_file_unique_id(&self, file_unique_id: &str) -> Vec<FileEntry> {
-        let entries = self.entries.read().await;
-        let mut matched: Vec<FileEntry> = entries
-            .values()
-            .filter(|entry| entry.file_unique_id == file_unique_id)
+        let data = self.data.read().await;
+        let mut matched: Vec<FileEntry> = data
+            .by_unique_id
+            .get(file_unique_id)
+            .into_iter()
+            .flatten()
+            .filter_map(|token| data.entries.get(token))
             .cloned()
             .collect();
         matched.sort_by(|a, b| token_rank(&a.token).cmp(&token_rank(&b.token)));
@@ -99,11 +139,44 @@ impl FileIndex {
 
     /// 按 token 删除条目，返回是否删除成功。
     pub async fn remove(&self, token: &str) -> Result<bool> {
-        let mut entries = self.entries.write().await;
-        if entries.remove(token).is_none() {
-            return Ok(false);
+        let _persist = self.persist.lock().await;
+        let entries = {
+            let mut data = self.data.write().await;
+            let Some(entry) = data.entries.remove(token) else {
+                return Ok(false);
+            };
+            if let Some(tokens) = data.by_unique_id.get_mut(&entry.file_unique_id) {
+                tokens.remove(token);
+                if tokens.is_empty() {
+                    data.by_unique_id.remove(&entry.file_unique_id);
+                }
+            }
+            data.entries.clone()
+        };
+        let bytes = serde_json::to_vec_pretty(&entries)?;
+        self.write_bytes(bytes).await?;
+        Ok(true)
+    }
+
+    pub async fn unique_token(&self, base: &str, preferred_len: usize) -> String {
+        let data = self.data.read().await;
+        for length in preferred_len..=base.len() {
+            let candidate = base[..length].to_owned();
+            if !data.entries.contains_key(&candidate) {
+                return candidate;
+            }
         }
-        let bytes = serde_json::to_vec_pretty(&*entries)?;
+        let mut suffix = data.entries.len();
+        loop {
+            let candidate = format!("{base}-{suffix}");
+            if !data.entries.contains_key(&candidate) {
+                return candidate;
+            }
+            suffix += 1;
+        }
+    }
+
+    async fn write_bytes(&self, bytes: Vec<u8>) -> Result<()> {
         let temporary = self.path.with_extension("json.tmp");
         fs::write(&temporary, bytes)
             .await
@@ -111,25 +184,7 @@ impl FileIndex {
         fs::rename(&temporary, &self.path)
             .await
             .with_context(|| format!("替换索引文件失败：{}", self.path.display()))?;
-        Ok(true)
-    }
-
-    pub async fn unique_token(&self, base: &str, preferred_len: usize) -> String {
-        let entries = self.entries.read().await;
-        for length in preferred_len..=base.len() {
-            let candidate = base[..length].to_owned();
-            if !entries.contains_key(&candidate) {
-                return candidate;
-            }
-        }
-        let mut suffix = entries.len();
-        loop {
-            let candidate = format!("{base}-{suffix}");
-            if !entries.contains_key(&candidate) {
-                return candidate;
-            }
-            suffix += 1;
-        }
+        Ok(())
     }
 }
 
@@ -152,7 +207,8 @@ pub fn make_hash(name: &str, size: u64, mime: &str, file_unique_id: &str) -> Str
 
 #[cfg(test)]
 mod tests {
-    use super::token_rank;
+    use super::{FileEntry, FileIndex, token_rank};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn ranks_tokens_by_suffix_number() {
@@ -163,5 +219,52 @@ mod tests {
         assert!(token_rank("abc-1") < token_rank("abc-4"));
         // 非数字后缀排最后
         assert!(token_rank("abc-10") < token_rank("abc-x"));
+    }
+
+    fn temp_path() -> std::path::PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("tgfsb-store-{}-{nonce}.json", std::process::id()))
+    }
+
+    fn entry(token: &str, unique_id: &str) -> FileEntry {
+        FileEntry {
+            token: token.to_owned(),
+            channel_message_id: 1,
+            file_name: "file.bin".to_owned(),
+            file_size: 3,
+            mime_type: "application/octet-stream".to_owned(),
+            file_unique_id: unique_id.to_owned(),
+            owner_id: 1,
+            source_chat_id: 1,
+            source_message_id: 1,
+            file_id: "file-id".to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn reverse_index_and_snapshot_order_survive_reopen() {
+        let path = temp_path();
+        let index = FileIndex::open(&path).await.unwrap();
+        index.insert(entry("abc-1", "same")).await.unwrap();
+        index.insert(entry("abc", "same")).await.unwrap();
+        index.insert(entry("other", "different")).await.unwrap();
+
+        assert_eq!(index.find_duplicate("same").await.unwrap().token, "abc");
+        assert_eq!(index.list_by_file_unique_id("same").await.len(), 2);
+        assert!(index.remove("abc-1").await.unwrap());
+        assert_eq!(index.find_duplicate("same").await.unwrap().token, "abc");
+
+        // The on-disk snapshot must include the latest removal and reverse-index rebuild.
+        let reopened = FileIndex::open(&path).await.unwrap();
+        assert!(reopened.get("abc-1").await.is_none());
+        assert_eq!(reopened.find_duplicate("same").await.unwrap().token, "abc");
+        assert_eq!(
+            reopened.find_duplicate("different").await.unwrap().token,
+            "other"
+        );
+        let _ = std::fs::remove_file(path);
     }
 }
