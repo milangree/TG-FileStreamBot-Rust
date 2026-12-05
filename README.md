@@ -78,6 +78,15 @@ HTTP 服务监听 `HOST:PORT`。机器人回复中使用 `PUBLIC_URL` 作为公�
 | `STREAM_CHUNK_SIZE_BYTES` | 否 | `524288` | Grammers 分片大小；必须为 4096 的整数倍，范围 4096–524288；仅在 `ADMIN_SETTINGS_FILE` 首次创建时作为初始值 |
 | `DOWNLOAD_BOT_TOKENS` | 否 | 空 | 仅承接下载、在线播放和在线预览的子 Bot 令牌，多个用逗号分隔；主 Bot 继续处理所有 Bot API 更新 |
 | `LOG_CHANNEL_USERNAME` | 否 | 空 | 公开归档频道用户名（不带 `@`），用于各媒体 Bot 冷启动解析频道引用；私有频道可留空 |
+| `LINK_SIGNING_SECRET` | 否 | 空 | HMAC-SHA256 临时链接密钥；留空保持旧版永久链接 |
+| `LINK_SIGNING_TTL_SEC` | 否 | `86400` | 临时链接有效期（秒） |
+| `LINK_SIGNING_BIND_USER` | 否 | `false` | 是否将 Telegram 用户 ID 绑定到签名链接；绑定后链接需带 `uid` 参数 |
+| `ALLOW_LEGACY_LINKS` | 否 | `true` | 签名开启后是否继续接受无签名旧链接 |
+| `PER_USER_STREAM_LIMIT` | 否 | `0` | 单用户同时流请求上限；`0` 表示不限 |
+| `PER_USER_UPLOAD_LIMIT` | 否 | `0` | 单用户同时上传上限；`0` 表示不限 |
+| `DAILY_UPLOAD_COUNT_LIMIT` | 否 | `0` | 单用户每日上传文件数上限；`0` 表示不限 |
+| `DAILY_UPLOAD_BYTES_LIMIT` | 否 | `0` | 单用户每日上传字节数上限；`0` 表示不限 |
+| `FILE_EXPIRY_SEC` | 否 | `0` | 文件链接与索引保留秒数；`0` 表示永久，过期后自动移除索引 |
 | `RUST_LOG` | 否 | `info` | 日志级别过滤器 |
 
 ## 云包快速开始

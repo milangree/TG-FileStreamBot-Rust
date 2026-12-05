@@ -1,9 +1,10 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     fs,
@@ -29,6 +30,14 @@ pub struct FileEntry {
     /// Bot API 文件标识；有值时优先用 Bot API 下载，避开 MTProto 频道 access_hash 问题。
     #[serde(default)]
     pub file_id: String,
+    /// Unix 时间戳（秒）；缺失或为 null 表示永久保留。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+}
+
+struct TokenReservationState {
+    id: u64,
+    expires_at: Instant,
 }
 
 #[derive(Default)]
@@ -37,6 +46,10 @@ struct IndexData {
     // Reverse lookup keeps duplicate checks proportional to one file's entries,
     // rather than scanning the complete index on every upload.
     by_unique_id: HashMap<String, HashSet<String>>,
+    // Reservations are intentionally in-memory: an unfinished copyMessage must
+    // not make a token durable, and its TTL bounds a crashed upload's impact.
+    reservations: HashMap<String, TokenReservationState>,
+    next_reservation_id: u64,
 }
 
 #[derive(Clone)]
@@ -75,19 +88,113 @@ impl FileIndex {
             data: Arc::new(RwLock::new(IndexData {
                 entries,
                 by_unique_id,
+                reservations: HashMap::new(),
+                next_reservation_id: 0,
             })),
             persist: Arc::new(Mutex::new(())),
         })
     }
 
     pub async fn get(&self, token: &str) -> Option<FileEntry> {
-        self.data.read().await.entries.get(token).cloned()
+        let data = self.data.read().await;
+        data.entries
+            .get(token)
+            .filter(|entry| !is_expired(entry.expires_at, unix_now()))
+            .cloned()
+    }
+
+    /// Reserve a token while an external archive operation is in flight.
+    /// The reservation is checked and installed under one write lock, so two
+    /// concurrent uploads can never receive the same token. Reservations are
+    /// in-memory and expire automatically when this method or cleanup runs.
+    pub async fn reserve_token(
+        &self,
+        base: &str,
+        preferred_len: usize,
+        ttl: Duration,
+    ) -> Result<TokenReservation> {
+        if ttl.is_zero() {
+            bail!("token 预留 TTL 必须大于 0");
+        }
+        let mut data = self.data.write().await;
+        let now = Instant::now();
+        data.reservations
+            .retain(|_, reservation| reservation.expires_at > now);
+        let token = next_available_token(&data, base, preferred_len);
+        data.next_reservation_id = data.next_reservation_id.wrapping_add(1);
+        let id = data.next_reservation_id;
+        data.reservations.insert(
+            token.clone(),
+            TokenReservationState {
+                id,
+                expires_at: now + ttl,
+            },
+        );
+        Ok(TokenReservation {
+            index: self.clone(),
+            token,
+            id,
+            committed: false,
+        })
+    }
+
+    /// Remove expired persisted entries. Entries without an explicit expiry
+    /// remain untouched, preserving old JSON indexes exactly.
+    pub async fn cleanup_expired_entries(&self, now: i64) -> Result<usize> {
+        let _persist = self.persist.lock().await;
+        let (entries, removed) = {
+            let mut data = self.data.write().await;
+            let expired: Vec<String> = data
+                .entries
+                .iter()
+                .filter(|(_, entry)| is_expired(entry.expires_at, now))
+                .map(|(token, _)| token.clone())
+                .collect();
+            if expired.is_empty() {
+                return Ok(0);
+            }
+            for token in &expired {
+                if let Some(entry) = data.entries.remove(token) {
+                    remove_reverse_index(&mut data.by_unique_id, &entry);
+                }
+            }
+            (data.entries.clone(), expired.len())
+        };
+        let bytes = serde_json::to_vec_pretty(&entries)?;
+        if let Err(error) = self.write_bytes(bytes).await {
+            // Re-open the current on-disk snapshot to avoid silently keeping a
+            // partially persisted in-memory index after a failed cleanup.
+            let mut data = self.data.write().await;
+            let restored: HashMap<String, FileEntry> = match fs::read(&self.path).await {
+                Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or(entries),
+                Err(_) => entries,
+            };
+            data.entries = restored;
+            data.by_unique_id = build_reverse_index(&data.entries);
+            return Err(error);
+        }
+        Ok(removed)
+    }
+
+    /// Remove reservations whose TTL elapsed. This is cheap and safe to call
+    /// from a periodic task; callers do not need to track individual uploads.
+    pub async fn cleanup_expired_reservations(&self) -> usize {
+        let mut data = self.data.write().await;
+        let before = data.reservations.len();
+        data.reservations
+            .retain(|_, reservation| reservation.expires_at > Instant::now());
+        before.saturating_sub(data.reservations.len())
     }
 
     pub async fn insert(&self, entry: FileEntry) -> Result<()> {
         let _persist = self.persist.lock().await;
         {
             let mut data = self.data.write().await;
+            data.reservations
+                .retain(|_, reservation| reservation.expires_at > Instant::now());
+            if data.reservations.contains_key(&entry.token) {
+                bail!("token {} 已被预留", entry.token);
+            }
             if let Some(previous) = data.entries.insert(entry.token.clone(), entry.clone()) {
                 if let Some(tokens) = data.by_unique_id.get_mut(&previous.file_unique_id) {
                     tokens.remove(&previous.token);
@@ -112,17 +219,29 @@ impl FileIndex {
     /// 查找同一文件的已有条目；按 Telegram 文件唯一 ID 判定重复。
     /// 优先返回最早的一批（短 token 优先），确保重复上传始终返回第一次生成的链接。
     pub async fn find_duplicate(&self, file_unique_id: &str) -> Option<FileEntry> {
+        let now = unix_now();
         let data = self.data.read().await;
         data.by_unique_id
             .get(file_unique_id)
             .into_iter()
             .flatten()
             .filter_map(|token| data.entries.get(token))
+            .filter(|entry| !is_expired(entry.expires_at, now))
             .min_by(|a, b| token_rank(&a.token).cmp(&token_rank(&b.token)))
             .cloned()
     }
 
-    /// 列出同一文件（按 Telegram 文件唯一 ID）的全部条目，按首次生成顺序排列。
+    /// List expired entries so callers can clean their external archive copies.
+    pub async fn expired_entries(&self, now: i64) -> Vec<FileEntry> {
+        let data = self.data.read().await;
+        data.entries
+            .values()
+            .filter(|entry| is_expired(entry.expires_at, now))
+            .cloned()
+            .collect()
+    }
+
+    /// 列出同一文件（按 Telegram 文件唯一 ID）的全部有效条目，按首次生成顺序排列。
     pub async fn list_by_file_unique_id(&self, file_unique_id: &str) -> Vec<FileEntry> {
         let data = self.data.read().await;
         let mut matched: Vec<FileEntry> = data
@@ -131,6 +250,7 @@ impl FileIndex {
             .into_iter()
             .flatten()
             .filter_map(|token| data.entries.get(token))
+            .filter(|entry| !is_expired(entry.expires_at, unix_now()))
             .cloned()
             .collect();
         matched.sort_by(|a, b| token_rank(&a.token).cmp(&token_rank(&b.token)));
@@ -158,22 +278,72 @@ impl FileIndex {
         Ok(true)
     }
 
+    /// Legacy read-only helper. New writes must use `reserve_token` so the
+    /// check-and-claim operation is atomic across concurrent uploads.
     pub async fn unique_token(&self, base: &str, preferred_len: usize) -> String {
         let data = self.data.read().await;
-        for length in preferred_len..=base.len() {
-            let candidate = base[..length].to_owned();
-            if !data.entries.contains_key(&candidate) {
-                return candidate;
-            }
+        next_available_token(&data, base, preferred_len)
+    }
+
+    async fn release_reservation(&self, token: &str, id: u64) {
+        let mut data = self.data.write().await;
+        if data
+            .reservations
+            .get(token)
+            .is_some_and(|reservation| reservation.id == id)
+        {
+            data.reservations.remove(token);
         }
-        let mut suffix = data.entries.len();
-        loop {
-            let candidate = format!("{base}-{suffix}");
-            if !data.entries.contains_key(&candidate) {
-                return candidate;
-            }
-            suffix += 1;
+    }
+
+    async fn commit_reservation(
+        &self,
+        reservation: &mut TokenReservation,
+        entry: FileEntry,
+    ) -> Result<()> {
+        if reservation.committed || entry.token != reservation.token {
+            bail!("token reservation 无效或已提交");
         }
+        let _persist = self.persist.lock().await;
+        let previous = {
+            let mut data = self.data.write().await;
+            let Some(state) = data.reservations.get(&reservation.token) else {
+                bail!("token reservation 已释放或已过期");
+            };
+            if state.id != reservation.id || state.expires_at <= Instant::now() {
+                data.reservations.remove(&reservation.token);
+                bail!("token reservation 已释放或已过期");
+            }
+            if data.entries.contains_key(&entry.token) {
+                bail!("token {} 已存在", entry.token);
+            }
+            data.reservations.remove(&reservation.token);
+            data.by_unique_id
+                .entry(entry.file_unique_id.clone())
+                .or_default()
+                .insert(entry.token.clone());
+            data.entries.insert(entry.token.clone(), entry)
+        };
+        let bytes = {
+            let data = self.data.read().await;
+            serde_json::to_vec_pretty(&data.entries)?
+        };
+        if let Err(error) = self.write_bytes(bytes).await {
+            let mut data = self.data.write().await;
+            if let Some(inserted) = data.entries.remove(&reservation.token) {
+                remove_reverse_index(&mut data.by_unique_id, &inserted);
+            }
+            if let Some(previous) = previous {
+                data.by_unique_id
+                    .entry(previous.file_unique_id.clone())
+                    .or_default()
+                    .insert(previous.token.clone());
+                data.entries.insert(previous.token.clone(), previous);
+            }
+            return Err(error);
+        }
+        reservation.committed = true;
+        Ok(())
     }
 
     async fn write_bytes(&self, bytes: Vec<u8>) -> Result<()> {
@@ -186,6 +356,89 @@ impl FileIndex {
             .with_context(|| format!("替换索引文件失败：{}", self.path.display()))?;
         Ok(())
     }
+}
+
+/// A token claimed by `FileIndex::reserve_token` until committed or released.
+pub struct TokenReservation {
+    index: FileIndex,
+    token: String,
+    id: u64,
+    committed: bool,
+}
+
+impl TokenReservation {
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// Persist the finished entry and atomically consume this reservation.
+    pub async fn commit(mut self, entry: FileEntry) -> Result<()> {
+        let index = self.index.clone();
+        index.commit_reservation(&mut self, entry).await
+    }
+
+    /// Release a failed/incomplete reservation immediately. TTL cleanup still
+    /// handles callers that drop a reservation without calling this method.
+    pub async fn release(self) {
+        self.index.release_reservation(&self.token, self.id).await;
+    }
+}
+
+impl Drop for TokenReservation {
+    fn drop(&mut self) {
+        // Drop cannot await. The reservation's timer, started by reserve_token,
+        // performs eventual cleanup; explicit `release` is available for fast
+        // failure paths.
+    }
+}
+
+fn next_available_token(data: &IndexData, base: &str, preferred_len: usize) -> String {
+    let preferred_len = preferred_len.min(base.len()).max(1);
+    for length in preferred_len..=base.len() {
+        let candidate = base[..length].to_owned();
+        if !data.entries.contains_key(&candidate) && !data.reservations.contains_key(&candidate) {
+            return candidate;
+        }
+    }
+    let mut suffix = data.entries.len().saturating_add(data.reservations.len());
+    loop {
+        let candidate = format!("{base}-{suffix}");
+        if !data.entries.contains_key(&candidate) && !data.reservations.contains_key(&candidate) {
+            return candidate;
+        }
+        suffix = suffix.saturating_add(1);
+    }
+}
+
+fn remove_reverse_index(by_unique_id: &mut HashMap<String, HashSet<String>>, entry: &FileEntry) {
+    if let Some(tokens) = by_unique_id.get_mut(&entry.file_unique_id) {
+        tokens.remove(&entry.token);
+        if tokens.is_empty() {
+            by_unique_id.remove(&entry.file_unique_id);
+        }
+    }
+}
+
+fn build_reverse_index(entries: &HashMap<String, FileEntry>) -> HashMap<String, HashSet<String>> {
+    let mut by_unique_id = HashMap::new();
+    for (token, entry) in entries {
+        by_unique_id
+            .entry(entry.file_unique_id.clone())
+            .or_insert_with(HashSet::new)
+            .insert(token.clone());
+    }
+    by_unique_id
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or_default()
+}
+
+fn is_expired(expires_at: Option<i64>, now: i64) -> bool {
+    expires_at.is_some_and(|expires_at| expires_at <= now)
 }
 
 /// 计算 token 的先后顺序：无后缀最早，随后按数字后缀升序。
@@ -208,7 +461,7 @@ pub fn make_hash(name: &str, size: u64, mime: &str, file_unique_id: &str) -> Str
 #[cfg(test)]
 mod tests {
     use super::{FileEntry, FileIndex, token_rank};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     #[test]
     fn ranks_tokens_by_suffix_number() {
@@ -241,7 +494,60 @@ mod tests {
             source_chat_id: 1,
             source_message_id: 1,
             file_id: "file-id".to_owned(),
+            expires_at: None,
         }
+    }
+
+    #[tokio::test]
+    async fn concurrent_reservations_claim_distinct_tokens_and_release_for_reuse() {
+        let path = temp_path();
+        let index = FileIndex::open(&path).await.unwrap();
+        let (first, second) = tokio::join!(
+            index.reserve_token("abcdef", 3, Duration::from_secs(30)),
+            index.reserve_token("abcdef", 3, Duration::from_secs(30)),
+        );
+        let first = first.unwrap();
+        let second = second.unwrap();
+        assert_ne!(first.token(), second.token());
+        let released = first.token().to_owned();
+        first.release().await;
+        let replacement = index
+            .reserve_token("abcdef", 3, Duration::from_secs(30))
+            .await
+            .unwrap();
+        assert_eq!(replacement.token(), released);
+        replacement.release().await;
+        second.release().await;
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn expiry_hides_then_removes_entries_and_preserves_legacy_entries() {
+        let path = temp_path();
+        let index = FileIndex::open(&path).await.unwrap();
+        let now = super::unix_now();
+        let mut expired = entry("expired", "same");
+        expired.expires_at = Some(now - 1);
+        index.insert(expired).await.unwrap();
+        index.insert(entry("permanent", "same")).await.unwrap();
+
+        assert!(index.get("expired").await.is_none());
+        assert_eq!(
+            index.find_duplicate("same").await.unwrap().token,
+            "permanent"
+        );
+        assert_eq!(index.expired_entries(now).await.len(), 1);
+        assert_eq!(index.cleanup_expired_entries(now).await.unwrap(), 1);
+        assert!(index.get("expired").await.is_none());
+        assert_eq!(
+            index.find_duplicate("same").await.unwrap().token,
+            "permanent"
+        );
+
+        // Existing JSON entries without expires_at remain permanent.
+        let reopened = FileIndex::open(&path).await.unwrap();
+        assert_eq!(reopened.get("permanent").await.unwrap().expires_at, None);
+        let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]

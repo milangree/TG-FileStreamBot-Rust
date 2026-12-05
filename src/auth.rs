@@ -1,12 +1,19 @@
 use anyhow::{Context, Result};
+use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
+use sha2::Sha256;
 use std::{
     collections::{HashMap, HashSet},
+    fmt,
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, Mutex, MutexGuard},
     time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::{fs, sync::RwLock};
+
+use crate::config::Config;
+
+type HmacSha256 = Hmac<Sha256>;
 
 fn now_sec() -> i64 {
     SystemTime::now()
@@ -65,6 +72,327 @@ pub struct AuthControl {
     store: Arc<RwLock<AuthStore>>,
     // Serializes snapshots so concurrent updates cannot overwrite newer JSON with stale data.
     persist_lock: Arc<tokio::sync::Mutex<()>>,
+    quota: Arc<Mutex<HashMap<i64, UserQuota>>>,
+}
+
+/// Signed-link verifier and issuer. The payload is `token|expires_at|user_id`;
+/// the user component is empty unless user binding is enabled.
+#[derive(Clone)]
+pub struct LinkSigner {
+    secret: Arc<Vec<u8>>,
+    ttl_sec: u64,
+    bind_user: bool,
+    allow_legacy_links: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedLink {
+    pub expires_at: i64,
+    pub signature: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkVerification {
+    Valid,
+    Legacy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkError {
+    MissingSignature,
+    MissingExpiry,
+    MissingBoundUser,
+    InvalidExpiry,
+    Expired,
+    InvalidSignature,
+}
+
+impl fmt::Display for LinkError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = match self {
+            Self::MissingSignature => "缺少链接签名",
+            Self::MissingExpiry => "缺少链接过期时间",
+            Self::MissingBoundUser => "签名链接需要用户绑定信息",
+            Self::InvalidExpiry => "链接过期时间无效",
+            Self::Expired => "链接已过期",
+            Self::InvalidSignature => "链接签名无效",
+        };
+        f.write_str(message)
+    }
+}
+
+impl std::error::Error for LinkError {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuotaError {
+    StreamConcurrency { limit: usize },
+    UploadConcurrency { limit: usize },
+    DailyUploadCount { limit: u64 },
+    DailyUploadBytes { limit: u64 },
+}
+
+impl fmt::Display for QuotaError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::StreamConcurrency { limit } => {
+                write!(f, "在线播放并发数已达到上限 ({limit})")
+            }
+            Self::UploadConcurrency { limit } => {
+                write!(f, "上传并发数已达到上限 ({limit})")
+            }
+            Self::DailyUploadCount { limit } => {
+                write!(f, "今日上传次数已达到上限 ({limit})")
+            }
+            Self::DailyUploadBytes { limit } => {
+                write!(f, "今日上传容量已达到上限 ({limit} 字节)")
+            }
+        }
+    }
+}
+
+impl std::error::Error for QuotaError {}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QuotaSnapshot {
+    pub day: i64,
+    pub active_streams: usize,
+    pub active_uploads: usize,
+    pub daily_upload_count: u64,
+    pub daily_upload_bytes: u64,
+}
+
+#[derive(Debug, Default)]
+struct UserQuota {
+    day: i64,
+    active_streams: usize,
+    active_uploads: usize,
+    daily_upload_count: u64,
+    daily_upload_bytes: u64,
+}
+
+/// A stream concurrency lease. Dropping it releases the user's active slot.
+pub struct StreamPermit {
+    quota: Arc<Mutex<HashMap<i64, UserQuota>>>,
+    user_id: i64,
+    released: bool,
+}
+
+/// An upload lease. `commit` keeps daily usage; dropping an uncommitted lease rolls it back.
+pub struct UploadPermit {
+    quota: Arc<Mutex<HashMap<i64, UserQuota>>>,
+    user_id: i64,
+    day: i64,
+    bytes: u64,
+    committed: bool,
+}
+
+impl LinkSigner {
+    pub fn from_config(config: &Config) -> Option<Self> {
+        config.signing_secret.as_deref().map(|secret| Self {
+            secret: Arc::new(secret.as_bytes().to_vec()),
+            ttl_sec: config.signing_ttl_sec,
+            bind_user: config.signing_bind_user,
+            allow_legacy_links: config.allow_legacy_links,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn new(
+        secret: impl AsRef<[u8]>,
+        ttl_sec: u64,
+        bind_user: bool,
+        allow_legacy_links: bool,
+    ) -> Result<Self, LinkError> {
+        if secret.as_ref().is_empty() || ttl_sec == 0 {
+            return Err(LinkError::InvalidSignature);
+        }
+        Ok(Self {
+            secret: Arc::new(secret.as_ref().to_vec()),
+            ttl_sec,
+            bind_user,
+            allow_legacy_links,
+        })
+    }
+
+    pub fn binds_user(&self) -> bool {
+        self.bind_user
+    }
+
+    pub fn issue(&self, token: &str, user_id: Option<i64>) -> Result<SignedLink, LinkError> {
+        self.issue_at(token, user_id, now_sec())
+    }
+
+    pub fn issue_at(
+        &self,
+        token: &str,
+        user_id: Option<i64>,
+        now: i64,
+    ) -> Result<SignedLink, LinkError> {
+        if self.bind_user && user_id.is_none() {
+            return Err(LinkError::MissingBoundUser);
+        }
+        let expires_at = now.saturating_add(self.ttl_sec.min(i64::MAX as u64) as i64);
+        let signature = self.signature(token, expires_at, user_id);
+        Ok(SignedLink {
+            expires_at,
+            signature,
+        })
+    }
+
+    pub fn verify(
+        &self,
+        token: &str,
+        expires_at: Option<&str>,
+        signature: Option<&str>,
+        user_id: Option<i64>,
+    ) -> Result<LinkVerification, LinkError> {
+        self.verify_at(token, expires_at, signature, user_id, now_sec())
+    }
+
+    pub fn verify_at(
+        &self,
+        token: &str,
+        expires_at: Option<&str>,
+        signature: Option<&str>,
+        user_id: Option<i64>,
+        now: i64,
+    ) -> Result<LinkVerification, LinkError> {
+        let (Some(expires_raw), Some(signature)) = (expires_at, signature) else {
+            if expires_at.is_none() && signature.is_none() && self.allow_legacy_links {
+                return Ok(LinkVerification::Legacy);
+            }
+            return if expires_at.is_none() {
+                Err(LinkError::MissingExpiry)
+            } else {
+                Err(LinkError::MissingSignature)
+            };
+        };
+        let expires_at = expires_raw
+            .parse::<i64>()
+            .map_err(|_| LinkError::InvalidExpiry)?;
+        if expires_at <= now {
+            return Err(LinkError::Expired);
+        }
+        if self.bind_user && user_id.is_none() {
+            return Err(LinkError::MissingBoundUser);
+        }
+        let expected = self.signature(token, expires_at, user_id);
+        if !constant_time_hex_eq(signature, &expected) {
+            return Err(LinkError::InvalidSignature);
+        }
+        Ok(LinkVerification::Valid)
+    }
+
+    fn signature(&self, token: &str, expires_at: i64, user_id: Option<i64>) -> String {
+        let bound_user = if self.bind_user {
+            user_id.map(|id| id.to_string()).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let payload = format!("{token}|{expires_at}|{bound_user}");
+        let mut mac = HmacSha256::new_from_slice(&self.secret)
+            .expect("HMAC accepts keys of any non-zero length");
+        mac.update(payload.as_bytes());
+        hex_encode(&mac.finalize().into_bytes())
+    }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        output.push(HEX[(byte >> 4) as usize] as char);
+        output.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    output
+}
+
+fn constant_time_hex_eq(actual: &str, expected: &str) -> bool {
+    if actual.len() != expected.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (left, right) in actual.bytes().zip(expected.bytes()) {
+        diff |= left ^ right;
+    }
+    diff == 0
+}
+
+fn lock_quota(quota: &Mutex<HashMap<i64, UserQuota>>) -> MutexGuard<'_, HashMap<i64, UserQuota>> {
+    quota
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn utc_day(now: i64) -> i64 {
+    now.div_euclid(86_400)
+}
+
+fn rotate_day(entry: &mut UserQuota, day: i64) {
+    if entry.day != day {
+        entry.day = day;
+        entry.daily_upload_count = 0;
+        entry.daily_upload_bytes = 0;
+    }
+}
+
+impl StreamPermit {
+    pub fn release(mut self) {
+        self.released = true;
+        let mut quotas = lock_quota(&self.quota);
+        if let Some(entry) = quotas.get_mut(&self.user_id) {
+            entry.active_streams = entry.active_streams.saturating_sub(1);
+        }
+    }
+}
+
+impl Drop for StreamPermit {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        let mut quotas = lock_quota(&self.quota);
+        if let Some(entry) = quotas.get_mut(&self.user_id) {
+            entry.active_streams = entry.active_streams.saturating_sub(1);
+        }
+    }
+}
+
+impl UploadPermit {
+    pub fn commit(mut self) {
+        self.committed = true;
+        let mut quotas = lock_quota(&self.quota);
+        if let Some(entry) = quotas.get_mut(&self.user_id) {
+            entry.active_uploads = entry.active_uploads.saturating_sub(1);
+        }
+    }
+
+    pub fn release(mut self) {
+        if !self.committed {
+            self.release_uncommitted();
+            self.committed = true;
+        }
+    }
+
+    fn release_uncommitted(&mut self) {
+        let mut quotas = lock_quota(&self.quota);
+        if let Some(entry) = quotas.get_mut(&self.user_id) {
+            entry.active_uploads = entry.active_uploads.saturating_sub(1);
+            if entry.day == self.day {
+                entry.daily_upload_count = entry.daily_upload_count.saturating_sub(1);
+                entry.daily_upload_bytes = entry.daily_upload_bytes.saturating_sub(self.bytes);
+            }
+        }
+    }
+}
+
+impl Drop for UploadPermit {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.release_uncommitted();
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -154,12 +482,113 @@ impl AuthControl {
             path,
             store: Arc::new(RwLock::new(store)),
             persist_lock: Arc::new(tokio::sync::Mutex::new(())),
+            quota: Arc::new(Mutex::new(HashMap::new())),
         };
         if changed {
             let snapshot = control.store.read().await.clone();
             control.persist(&snapshot).await?;
         }
         Ok(control)
+    }
+
+    /// Acquire one per-user stream slot. A zero limit means unlimited.
+    pub fn try_acquire_stream(
+        &self,
+        user_id: i64,
+        limit: usize,
+    ) -> Result<StreamPermit, QuotaError> {
+        let mut quotas = lock_quota(&self.quota);
+        let entry = quotas.entry(user_id).or_default();
+        if limit > 0 && entry.active_streams >= limit {
+            return Err(QuotaError::StreamConcurrency { limit });
+        }
+        entry.active_streams = entry.active_streams.saturating_add(1);
+        Ok(StreamPermit {
+            quota: Arc::clone(&self.quota),
+            user_id,
+            released: false,
+        })
+    }
+
+    /// Reserve one upload and its expected size. A zero limit means unlimited.
+    /// The reservation counts against daily usage immediately; dropping without
+    /// `commit` rolls those counters back, while `commit` keeps daily usage.
+    pub fn try_reserve_upload(
+        &self,
+        user_id: i64,
+        bytes: u64,
+        concurrent_limit: usize,
+        daily_count_limit: u64,
+        daily_bytes_limit: u64,
+    ) -> Result<UploadPermit, QuotaError> {
+        let day = utc_day(now_sec());
+        let mut quotas = lock_quota(&self.quota);
+        let entry = quotas.entry(user_id).or_default();
+        rotate_day(entry, day);
+        if concurrent_limit > 0 && entry.active_uploads >= concurrent_limit {
+            return Err(QuotaError::UploadConcurrency {
+                limit: concurrent_limit,
+            });
+        }
+        if daily_count_limit > 0 && entry.daily_upload_count.saturating_add(1) > daily_count_limit {
+            return Err(QuotaError::DailyUploadCount {
+                limit: daily_count_limit,
+            });
+        }
+        if daily_bytes_limit > 0
+            && entry.daily_upload_bytes.saturating_add(bytes) > daily_bytes_limit
+        {
+            return Err(QuotaError::DailyUploadBytes {
+                limit: daily_bytes_limit,
+            });
+        }
+        entry.active_uploads = entry.active_uploads.saturating_add(1);
+        entry.daily_upload_count = entry.daily_upload_count.saturating_add(1);
+        entry.daily_upload_bytes = entry.daily_upload_bytes.saturating_add(bytes);
+        Ok(UploadPermit {
+            quota: Arc::clone(&self.quota),
+            user_id,
+            day,
+            bytes,
+            committed: false,
+        })
+    }
+
+    pub fn quota_snapshot(&self, user_id: i64) -> QuotaSnapshot {
+        let day = utc_day(now_sec());
+        let mut quotas = lock_quota(&self.quota);
+        let entry = quotas.entry(user_id).or_default();
+        rotate_day(entry, day);
+        QuotaSnapshot {
+            day: entry.day,
+            active_streams: entry.active_streams,
+            active_uploads: entry.active_uploads,
+            daily_upload_count: entry.daily_upload_count,
+            daily_upload_bytes: entry.daily_upload_bytes,
+        }
+    }
+
+    pub fn try_acquire_stream_with_config(
+        &self,
+        user_id: i64,
+        config: &Config,
+    ) -> Result<StreamPermit, QuotaError> {
+        self.try_acquire_stream(user_id, config.per_user_stream_limit)
+    }
+
+    pub fn try_reserve_upload_with_config(
+        &self,
+        user_id: i64,
+        bytes: u64,
+        config: &Config,
+    ) -> Result<UploadPermit, QuotaError> {
+        self.try_reserve_upload(
+            user_id,
+            bytes,
+            config.per_user_upload_limit,
+            config.daily_upload_count_limit,
+            config.daily_upload_bytes_limit,
+        )
     }
 
     /// 检查用户当前是否有权使用机器人（自动处理过期与白名单模式）。
@@ -404,6 +833,91 @@ mod tests {
         control.authorize(7002, None).await.unwrap();
         assert_eq!(control.extend(7002, 3600).await.unwrap(), Grant::Permanent);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn signed_links_verify_expiry_and_optional_user_binding() {
+        let signer = super::LinkSigner::new("test-secret", 60, true, false).unwrap();
+        let issued = signer.issue_at("abc123", Some(42), 1_000).unwrap();
+        assert_eq!(issued.signature.len(), 64);
+        assert_eq!(
+            signer
+                .verify_at(
+                    "abc123",
+                    Some(&issued.expires_at.to_string()),
+                    Some(&issued.signature),
+                    Some(42),
+                    1_010,
+                )
+                .unwrap(),
+            super::LinkVerification::Valid
+        );
+        assert_eq!(
+            signer.verify_at(
+                "abc123",
+                Some(&issued.expires_at.to_string()),
+                Some(&issued.signature),
+                Some(43),
+                1_010,
+            ),
+            Err(super::LinkError::InvalidSignature)
+        );
+        assert_eq!(
+            signer.verify_at(
+                "abc123",
+                Some(&issued.expires_at.to_string()),
+                Some(&issued.signature),
+                Some(42),
+                1_061,
+            ),
+            Err(super::LinkError::Expired)
+        );
+    }
+
+    #[test]
+    fn signed_links_keep_explicit_legacy_compatibility() {
+        let legacy = super::LinkSigner::new("test-secret", 60, false, true).unwrap();
+        assert_eq!(
+            legacy.verify_at("abc", None, None, None, 1_000).unwrap(),
+            super::LinkVerification::Legacy
+        );
+        let strict = super::LinkSigner::new("test-secret", 60, false, false).unwrap();
+        assert_eq!(
+            strict.verify_at("abc", None, None, None, 1_000),
+            Err(super::LinkError::MissingExpiry)
+        );
+    }
+
+    #[tokio::test]
+    async fn quota_limits_and_permit_drop_are_enforced() {
+        let path = std::env::temp_dir().join(format!("fsb-quota-test-{}", now_sec()));
+        let empty = std::collections::HashSet::new();
+        let control = super::AuthControl::open(path.clone(), &empty, &empty)
+            .await
+            .unwrap();
+        let stream = control.try_acquire_stream(7, 1).unwrap();
+        assert!(matches!(
+            control.try_acquire_stream(7, 1),
+            Err(super::QuotaError::StreamConcurrency { limit: 1 })
+        ));
+        drop(stream);
+        let _stream_again = control.try_acquire_stream(7, 1).unwrap();
+        let upload = control.try_reserve_upload(7, 10, 1, 1, 10).unwrap();
+        assert!(matches!(
+            control.try_reserve_upload(7, 1, 1, 1, 10),
+            Err(super::QuotaError::UploadConcurrency { limit: 1 })
+        ));
+        drop(upload);
+        let upload = control.try_reserve_upload(7, 10, 1, 1, 10).unwrap();
+        upload.commit();
+        assert_eq!(control.quota_snapshot(7).daily_upload_count, 1);
+        assert_eq!(control.quota_snapshot(7).daily_upload_bytes, 10);
+        assert!(matches!(
+            control.try_reserve_upload(7, 1, 1, 1, 10),
+            Err(super::QuotaError::DailyUploadCount { limit: 1 })
+        ));
+        drop(control);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]

@@ -77,7 +77,20 @@ curl -sI "https://files.example.com/stream/<令牌>"
 journalctl -u tg-filestreambot --since '10 min ago' --no-pager | grep -E '已加载流媒体设置|媒体工作器已连接|媒体工作器已就绪|媒体传输结束'
 # 应看到 source=environment_defaults 或 source=admin_settings_file、chunk_size_bytes=65536/131072/262144/524288，
 # 以及 media_workers 数量；公开频道配置 LOG_CHANNEL_USERNAME 后子 Bot 应在启动时就绪，私有频道则需首次归档更新后出现“媒体工作器已就绪”。
+
+# 7. Prometheus 指标与 Range 诊断
+curl -fsS http://127.0.0.1:8080/metrics | grep tg_filestream_
+curl -sD - -o /dev/null -r 0-1023 "https://files.example.com/download/<令牌>"
+# 响应应包含 X-TGFS-Range、X-TGFS-Backend、X-TGFS-Chunk-Size；/metrics 不包含 token、文件名或用户 ID。
 ```
+
+## 临时链接、配额与自动清理
+
+启用 `LINK_SIGNING_SECRET` 后，机器人发送的链接会附加 `expires` 与 `sig` 参数；签名使用 HMAC-SHA256，默认 24 小时有效。设置 `LINK_SIGNING_BIND_USER=true` 时还会附加 `uid`，服务端会校验链接与用户绑定。迁移期间可保持 `ALLOW_LEGACY_LINKS=true`，确认新链接正常后再关闭旧链接。
+
+`PER_USER_STREAM_LIMIT`、`PER_USER_UPLOAD_LIMIT`、`DAILY_UPLOAD_COUNT_LIMIT` 和 `DAILY_UPLOAD_BYTES_LIMIT` 均按 Telegram 用户独立统计，`0` 表示不限；超限的 HTTP 流请求返回 `429`，上传会在 Bot 中提示具体配额。每日统计按 UTC 日期滚动，上传失败会回滚预留额度。
+
+设置 `FILE_EXPIRY_SEC` 后，新索引条目会在对应秒数后过期；`0` 表示永久。显式设置过期时间的索引条目会在启动时和后台周期任务中清理；旧索引缺少 `expires_at` 的条目视为永久保留。如果归档频道不允许机器人删除消息，消息可能残留在频道中，但链接与索引仍会按期失效。
 
 若 `PUBLIC_URL` 与实际访问地址不一致，第 4 步会连不上；若索引或会话丢失，令牌会返回 404。
 

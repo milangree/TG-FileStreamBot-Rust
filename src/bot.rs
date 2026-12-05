@@ -2,13 +2,14 @@ use crate::{
     AppState,
     admin::AdminSettings,
     admin::{FILE_TYPE_KEYS, file_type_label},
+    auth::LinkSigner,
     config::Config,
-    store::{FileEntry, make_hash},
+    store::{FileEntry, FileIndex, make_hash},
 };
 use anyhow::{Context, Result};
 use reqwest::Client as HttpClient;
 use serde::Deserialize;
-use std::time::Duration;
+use std::{time::Duration, time::SystemTime, time::UNIX_EPOCH};
 use tokio::time::sleep;
 use tracing::{info, warn};
 
@@ -109,6 +110,39 @@ impl Role {
             Role::Regular => "普通用户",
         }
     }
+}
+
+pub async fn cleanup_expired_archives(
+    index: &FileIndex,
+    config: &Config,
+    now: i64,
+) -> Result<(usize, usize)> {
+    let expired = index.expired_entries(now).await;
+    if expired.is_empty() {
+        return Ok((0, 0));
+    }
+    let http = HttpClient::builder()
+        .timeout(Duration::from_secs(30))
+        .build()?;
+    let mut archives_deleted = 0;
+    for entry in &expired {
+        if entry.channel_message_id <= 0 {
+            continue;
+        }
+        let payload = serde_json::json!({
+            "chat_id": config.log_channel,
+            "message_id": entry.channel_message_id,
+        });
+        match bot_api_call::<bool>(&http, config, "deleteMessage", &payload).await {
+            Ok(true) => archives_deleted += 1,
+            Ok(false) => warn!(token = %entry.token, "Telegram 未删除过期归档消息"),
+            Err(error) => {
+                warn!(%error, token = %entry.token, "删除过期归档消息失败，将继续清理索引")
+            }
+        }
+    }
+    let entries_removed = index.cleanup_expired_entries(now).await?;
+    Ok((entries_removed, archives_deleted))
 }
 
 pub async fn poll(state: AppState) -> Result<()> {
@@ -1064,8 +1098,8 @@ async fn process_message(
         // 清理历史上重复转发到归档频道的消息（保留首次那条），并移除多余的索引条目
         cleanup_duplicates(http, state, &file.file_unique_id, &existing.token).await;
 
-        let download = format!("{}/download/{}", state.config.public_url, existing.token);
-        let stream = format!("{}/stream/{}", state.config.public_url, existing.token);
+        let download = public_link(&state.config, "download", &existing.token, owner_id);
+        let stream = public_link(&state.config, "stream", &existing.token, owner_id);
         let reply = format!(
             "文件名：<code>{}</code>\n文件大小：<code>{}</code>\n\n下载地址：<code>{}</code>",
             escape_html(&existing.file_name),
@@ -1088,12 +1122,34 @@ async fn process_message(
         return Ok(());
     }
 
+    let upload_permit =
+        match state
+            .auth
+            .try_reserve_upload_with_config(owner_id, file_size, &state.config)
+        {
+            Ok(permit) => permit,
+            Err(error) => {
+                let text = format!("<b>上传受限</b>：{}", escape_html(&error.to_string()));
+                let payload = serde_json::json!({
+                    "chat_id": message.chat.id,
+                    "text": text,
+                    "parse_mode": "HTML",
+                });
+                bot_api_call::<SentMessage>(http, &state.config, "sendMessage", &payload).await?;
+                return Ok(());
+            }
+        };
     let token_full = make_hash(&file_name, file_size, &mime_type, &file.file_unique_id);
-    let token = state
+    let reservation = state
         .index
-        .unique_token(&token_full, state.config.hash_length.min(token_full.len()))
-        .await;
-    let archived = bot_api_call::<SentMessage>(
+        .reserve_token(
+            &token_full,
+            state.config.hash_length.min(token_full.len()),
+            Duration::from_secs(120),
+        )
+        .await?;
+    let token = reservation.token().to_owned();
+    let archived = match bot_api_call::<SentMessage>(
         http,
         &state.config,
         "copyMessage",
@@ -1103,7 +1159,14 @@ async fn process_message(
             "message_id": message.message_id,
         }),
     )
-    .await?;
+    .await
+    {
+        Ok(archived) => archived,
+        Err(error) => {
+            reservation.release().await;
+            return Err(error);
+        }
+    };
     let entry = FileEntry {
         token: token.clone(),
         channel_message_id: archived.message_id,
@@ -1115,11 +1178,15 @@ async fn process_message(
         source_chat_id: message.chat.id,
         source_message_id: message.message_id,
         file_id: file.file_id.clone(),
+        expires_at: (state.config.file_expiry_sec > 0).then(|| {
+            unix_now().saturating_add(state.config.file_expiry_sec.min(i64::MAX as u64) as i64)
+        }),
     };
-    state.index.insert(entry).await?;
+    reservation.commit(entry).await?;
+    upload_permit.commit();
     // 下载链接只使用随机 hash，文件名由服务端 Content-Disposition 自动识别
-    let download = format!("{}/download/{}", state.config.public_url, token);
-    let stream = format!("{}/stream/{}", state.config.public_url, token);
+    let download = public_link(&state.config, "download", &token, owner_id);
+    let stream = public_link(&state.config, "stream", &token, owner_id);
     let mut reply = format!(
         "文件名：<code>{}</code>\n文件大小：<code>{}</code>\n\n下载地址：<code>{}</code>",
         escape_html(&file_name),
@@ -1252,6 +1319,33 @@ async fn cleanup_duplicates(
             warn!(%error, token = %entry.token, "移除重复索引失败");
         } else {
             info!(token = %entry.token, keep = %keep_token, "已清理重复索引条目");
+        }
+    }
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or_default()
+}
+
+fn public_link(config: &Config, kind: &str, token: &str, user_id: i64) -> String {
+    let base = format!("{}/{}/{}", config.public_url, kind, token);
+    let Some(signer) = LinkSigner::from_config(config) else {
+        return base;
+    };
+    match signer.issue(token, Some(user_id)) {
+        Ok(link) => {
+            let mut url = format!("{base}?expires={}&sig={}", link.expires_at, link.signature);
+            if signer.binds_user() {
+                url.push_str(&format!("&uid={user_id}"));
+            }
+            url
+        }
+        Err(error) => {
+            warn!(%error, %token, "生成签名链接失败，回退到旧链接");
+            base
         }
     }
 }
