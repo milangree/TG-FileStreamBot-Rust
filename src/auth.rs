@@ -11,7 +11,7 @@ use std::{
 };
 use tokio::{fs, sync::RwLock};
 
-use crate::config::Config;
+use crate::{admin::AdminSettings, config::Config};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -187,12 +187,13 @@ pub struct UploadPermit {
 }
 
 impl LinkSigner {
-    pub fn from_config(config: &Config) -> Option<Self> {
-        config.signing_secret.as_deref().map(|secret| Self {
+    /// Per-user link behavior is read from the persisted admin snapshot; the HMAC secret stays private config.
+    pub fn from_settings(secret: Option<&str>, settings: &AdminSettings) -> Option<Self> {
+        secret.filter(|value| !value.is_empty()).map(|secret| Self {
             secret: Arc::new(secret.as_bytes().to_vec()),
-            ttl_sec: config.signing_ttl_sec,
-            bind_user: config.signing_bind_user,
-            allow_legacy_links: config.allow_legacy_links,
+            ttl_sec: settings.signing_ttl_sec.max(1),
+            bind_user: settings.signing_bind_user,
+            allow_legacy_links: settings.allow_legacy_links,
         })
     }
 
@@ -568,6 +569,31 @@ impl AuthControl {
         }
     }
 
+    pub fn try_acquire_stream_with_limits(
+        &self,
+        user_id: i64,
+        per_user_stream_limit: usize,
+    ) -> Result<StreamPermit, QuotaError> {
+        self.try_acquire_stream(user_id, per_user_stream_limit)
+    }
+
+    pub fn try_reserve_upload_with_limits(
+        &self,
+        user_id: i64,
+        bytes: u64,
+        per_user_upload_limit: usize,
+        daily_upload_count_limit: u64,
+        daily_upload_bytes_limit: u64,
+    ) -> Result<UploadPermit, QuotaError> {
+        self.try_reserve_upload(
+            user_id,
+            bytes,
+            per_user_upload_limit,
+            daily_upload_count_limit,
+            daily_upload_bytes_limit,
+        )
+    }
+
     pub fn try_acquire_stream_with_config(
         &self,
         user_id: i64,
@@ -833,6 +859,25 @@ mod tests {
         control.authorize(7002, None).await.unwrap();
         assert_eq!(control.extend(7002, 3600).await.unwrap(), Grant::Permanent);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_drive_signing_ttl_user_binding_and_legacy_behavior() {
+        let settings = crate::admin::AdminSettings {
+            signing_ttl_sec: 300,
+            signing_bind_user: true,
+            allow_legacy_links: false,
+            ..crate::admin::AdminSettings::default()
+        };
+        let signer = super::LinkSigner::from_settings(Some("test-secret"), &settings).unwrap();
+        let issued = signer.issue_at("file-token", Some(77), 1_000).unwrap();
+        assert_eq!(issued.expires_at, 1_300);
+        assert!(signer.binds_user());
+        assert_eq!(
+            signer.verify_at("file-token", None, None, None, 1_001),
+            Err(super::LinkError::MissingExpiry)
+        );
+        assert!(super::LinkSigner::from_settings(Some(""), &settings).is_none());
     }
 
     #[test]

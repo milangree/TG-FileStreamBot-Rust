@@ -69,6 +69,22 @@ struct TgChat {
     #[serde(rename = "type")]
     kind: String,
 }
+#[derive(Debug, Deserialize)]
+struct TgBot {
+    id: i64,
+}
+#[derive(Debug, Deserialize)]
+struct TgChatMember {
+    status: String,
+    #[serde(default)]
+    can_invite_users: Option<bool>,
+    #[serde(default)]
+    can_promote_members: Option<bool>,
+}
+#[derive(Debug, Deserialize)]
+struct InviteLink {
+    invite_link: String,
+}
 #[derive(Debug, Deserialize, Clone)]
 struct TgPhoto {
     file_id: String,
@@ -143,6 +159,157 @@ pub async fn cleanup_expired_archives(
     }
     let entries_removed = index.cleanup_expired_entries(now).await?;
     Ok((entries_removed, archives_deleted))
+}
+
+async fn add_download_worker(http: &HttpClient, state: &AppState, token: &str) -> Result<i64> {
+    let token = token.trim();
+    let bot_id = crate::download_bots::token_bot_id(token)?;
+    let verified = verify_bot_token(http, token).await?;
+    anyhow::ensure!(verified.id == bot_id, "分流机器人令牌身份不匹配");
+    let worker_id = state.download_bots.add_worker(token).await?;
+    anyhow::ensure!(worker_id == bot_id, "分流机器人身份核验失败");
+    if let Err(error) = state
+        .admin
+        .upsert_download_bot(crate::admin::ManagedDownloadBot {
+            bot_id,
+            token: token.to_owned(),
+            target_chat_id: None,
+        })
+        .await
+    {
+        let _ = state.download_bots.remove_worker(bot_id).await;
+        return Err(error);
+    }
+    Ok(bot_id)
+}
+
+async fn verify_bot_token(http: &HttpClient, token: &str) -> Result<TgBot> {
+    let response = http
+        .post(api_url(token, "getMe"))
+        .send()
+        .await
+        .map_err(|_| anyhow::anyhow!("Telegram Bot 身份验证请求失败"))?;
+    if !response.status().is_success() {
+        anyhow::bail!("Telegram Bot 身份验证请求失败");
+    }
+    let payload: ApiResponse<TgBot> = response
+        .json()
+        .await
+        .map_err(|_| anyhow::anyhow!("Telegram Bot 身份验证响应无效"))?;
+    anyhow::ensure!(payload.ok, "Telegram Bot 令牌无效或已撤销");
+    payload
+        .result
+        .context("Telegram Bot 身份验证缺少机器人资料")
+}
+
+async fn create_worker_invite(
+    http: &HttpClient,
+    state: &AppState,
+    bot_id: i64,
+    chat_id: i64,
+) -> Result<String> {
+    let settings = state.admin.snapshot().await;
+    let worker = settings
+        .download_bots
+        .iter()
+        .find(|bot| bot.bot_id == bot_id)
+        .context("未找到此分流机器人")?;
+    let child = verify_bot_token(http, &worker.token).await?;
+    anyhow::ensure!(child.id == bot_id, "分流机器人令牌身份不匹配");
+    let main_bot_id = crate::download_bots::token_bot_id(&state.config.bot_token)?;
+    let member: TgChatMember = bot_api_call(
+        http,
+        &state.config,
+        "getChatMember",
+        &serde_json::json!({"chat_id": chat_id, "user_id": main_bot_id}),
+    )
+    .await?;
+    anyhow::ensure!(
+        member.status == "creator" || member.can_invite_users.unwrap_or(false),
+        "主 Bot 需要该目标的邀请用户权限"
+    );
+    let invite: InviteLink = bot_api_call(
+        http,
+        &state.config,
+        "createChatInviteLink",
+        &serde_json::json!({"chat_id": chat_id, "creates_join_request": false}),
+    )
+    .await?;
+    state
+        .admin
+        .upsert_download_bot(crate::admin::ManagedDownloadBot {
+            bot_id,
+            token: worker.token.clone(),
+            target_chat_id: Some(chat_id),
+        })
+        .await?;
+    Ok(format!(
+        "邀请链接：{}\n请由群组/频道管理者将 Bot ID {bot_id} 加入目标，并在其加入后点击‘提升管理员’。目标 chat_id：<code>{chat_id}</code>。机器人无法代替成员点击加入链接。",
+        escape_html(&invite.invite_link)
+    ))
+}
+
+async fn promote_download_worker(
+    http: &HttpClient,
+    state: &AppState,
+    bot_id: i64,
+    chat_id: i64,
+) -> Result<()> {
+    let settings = state.admin.snapshot().await;
+    let worker = settings
+        .download_bots
+        .iter()
+        .find(|bot| bot.bot_id == bot_id)
+        .context("未找到分流机器人")?;
+    anyhow::ensure!(
+        worker.target_chat_id == Some(chat_id),
+        "该群组/频道尚未与分流机器人完成邀请关联"
+    );
+    let child = verify_bot_token(http, &worker.token).await?;
+    anyhow::ensure!(child.id == bot_id, "分流机器人令牌身份不匹配");
+    let main_bot_id = crate::download_bots::token_bot_id(&state.config.bot_token)?;
+    let main_member: TgChatMember = bot_api_call(
+        http,
+        &state.config,
+        "getChatMember",
+        &serde_json::json!({"chat_id": chat_id, "user_id": main_bot_id}),
+    )
+    .await?;
+    anyhow::ensure!(
+        main_member.status == "creator" || main_member.can_promote_members.unwrap_or(false),
+        "主 Bot 需要该目标的提升管理员权限"
+    );
+    let member: TgChatMember = bot_api_call(
+        http,
+        &state.config,
+        "getChatMember",
+        &serde_json::json!({"chat_id": chat_id, "user_id": child.id}),
+    )
+    .await?;
+    anyhow::ensure!(
+        member.status != "left" && member.status != "kicked",
+        "分流机器人尚未加入目标群组/频道"
+    );
+    let grant = serde_json::json!({
+        "chat_id": chat_id,
+        "user_id": child.id,
+        "can_manage_chat": true,
+        "can_post_messages": true,
+        "can_invite_users": true,
+    });
+    bot_api_call::<bool>(http, &state.config, "promoteChatMember", &grant).await?;
+    let verified: TgChatMember = bot_api_call(
+        http,
+        &state.config,
+        "getChatMember",
+        &serde_json::json!({"chat_id": chat_id, "user_id": child.id}),
+    )
+    .await?;
+    anyhow::ensure!(
+        verified.status == "administrator" || verified.status == "creator",
+        "Telegram 未确认管理员权限"
+    );
+    Ok(())
 }
 
 pub async fn poll(state: AppState) -> Result<()> {
@@ -282,6 +449,25 @@ async fn handle_pending_input(
     let Some(pending) = pending else {
         return Ok(false);
     };
+    // 管理变更和凭据输入只允许管理员在私聊中发起，避免把令牌或设置写入群聊。
+    if matches!(
+        pending,
+        crate::PendingInput::Setting(_)
+            | crate::PendingInput::AddDownloadBot
+            | crate::PendingInput::SetWorkerTargetChat(_)
+            | crate::PendingInput::RemoveDownloadBot
+    ) && message.chat.kind != "private"
+    {
+        state.pending.write().await.remove(&user_id);
+        send_text(
+            http,
+            &state.config,
+            message.chat.id,
+            "管理输入仅可在与主 Bot 的私聊中完成，流程已清除。",
+        )
+        .await?;
+        return Ok(true);
+    }
     let text = message.text.as_deref().unwrap_or("").trim();
     if text.is_empty() {
         return Ok(false);
@@ -291,6 +477,103 @@ async fn handle_pending_input(
         state.pending.write().await.remove(&user_id);
         send_text(http, &state.config, message.chat.id, "已取消输入。").await?;
         return Ok(true);
+    }
+    match pending.clone() {
+        crate::PendingInput::Setting(key) => {
+            match state.admin.update_runtime_value(&key, text).await {
+                Ok(_) => {
+                    send_text(
+                        http,
+                        &state.config,
+                        message.chat.id,
+                        "设置已持久化并即时生效。",
+                    )
+                    .await?
+                }
+                Err(error) => {
+                    send_text(
+                        http,
+                        &state.config,
+                        message.chat.id,
+                        &format!("设置未保存：{}", escape_html(&error.to_string())),
+                    )
+                    .await?
+                }
+            }
+            state.pending.write().await.remove(&user_id);
+            return Ok(true);
+        }
+        crate::PendingInput::AddDownloadBot => {
+            match add_download_worker(http, state, text).await {
+                Ok(bot_id) => send_text(http, &state.config, message.chat.id, &format!("分流 Bot {bot_id} 已添加到媒体工作池。接着在面板为它生成目标邀请链接。令牌已保存在管理员设置文件中，不会回显。")).await?,
+                Err(error) => send_text(http, &state.config, message.chat.id, &format!("添加失败：{}", escape_html(&error.to_string()))).await?,
+            }
+            state.pending.write().await.remove(&user_id);
+            return Ok(true);
+        }
+        crate::PendingInput::SetWorkerTargetChat(bot_id) => {
+            let Ok(chat_id) = text.parse::<i64>() else {
+                send_text(
+                    http,
+                    &state.config,
+                    message.chat.id,
+                    "chat_id 应为数字；发送 quit 取消。",
+                )
+                .await?;
+                return Ok(true);
+            };
+            match create_worker_invite(http, state, bot_id, chat_id).await {
+                Ok(invite) => send_html(http, &state.config, message.chat.id, &invite).await?,
+                Err(error) => {
+                    send_text(
+                        http,
+                        &state.config,
+                        message.chat.id,
+                        &format!("创建邀请失败：{}", escape_html(&error.to_string())),
+                    )
+                    .await?
+                }
+            }
+            state.pending.write().await.remove(&user_id);
+            return Ok(true);
+        }
+        crate::PendingInput::RemoveDownloadBot => {
+            let Ok(bot_id) = text.parse::<i64>() else {
+                send_text(
+                    http,
+                    &state.config,
+                    message.chat.id,
+                    "请输入数字形式的 Bot ID。",
+                )
+                .await?;
+                return Ok(true);
+            };
+            let main_id = crate::download_bots::token_bot_id(&state.config.bot_token)?;
+            if bot_id == main_id {
+                send_text(
+                    http,
+                    &state.config,
+                    message.chat.id,
+                    "主 Bot 是唯一更新与归档入口，不能从工作池移除。",
+                )
+                .await?;
+            } else {
+                let _ = state.download_bots.remove_worker(bot_id).await?;
+                let _ = state.admin.remove_download_bot(bot_id).await?;
+                send_text(
+                    http,
+                    &state.config,
+                    message.chat.id,
+                    &format!(
+                        "分流 Bot {bot_id} 已停用并从池中移除；正在进行的传输完成后释放会话。"
+                    ),
+                )
+                .await?;
+            }
+            state.pending.write().await.remove(&user_id);
+            return Ok(true);
+        }
+        _ => {}
     }
     let mut parts = text.split_whitespace();
     let Ok(target_id) = parts.next().unwrap_or_default().parse::<i64>() else {
@@ -328,6 +611,7 @@ async fn handle_pending_input(
             )
             .await?;
         }
+        _ => return Ok(true),
     }
     state.pending.write().await.remove(&user_id);
     Ok(true)
@@ -378,6 +662,30 @@ async fn process_callback(
         return Ok(());
     }
 
+    if let Some(message) = &callback.message
+        && message.chat.kind != "private"
+    {
+        answer_callback(
+            http,
+            state,
+            &callback.id,
+            "管理操作请在与主 Bot 的私聊面板中完成",
+            true,
+        )
+        .await?;
+        return Ok(());
+    }
+    if callback.message.is_none() {
+        answer_callback(
+            http,
+            state,
+            &callback.id,
+            "请从私聊管理员面板发起此操作",
+            true,
+        )
+        .await?;
+        return Ok(());
+    }
     // 管理员：进入二级菜单
     if let Some(menu) = action.strip_prefix("menu:") {
         let (text, markup) = match menu {
@@ -385,26 +693,172 @@ async fn process_callback(
             "types" => types_panel(state).await,
             "auth" => auth_panel(state).await,
             "service" => service_panel(state).await,
+            "bots" => download_bots_panel(state).await,
+            "runtime" => runtime_panel(state).await,
+            "security" => security_panel(state).await,
+            "admin" => admin_panel(state).await,
             _ => admin_panel(state).await,
         };
         edit_panel(http, state, &callback, text, markup).await?;
         return Ok(());
     }
 
-    // 管理员：对话式输入
-    if matches!(action, "input:authorize" | "input:revoke") {
-        let pending = if action == "input:authorize" {
-            crate::PendingInput::Authorize
-        } else {
-            crate::PendingInput::Revoke
-        };
-        state.pending.write().await.insert(user_id, pending);
-        answer_callback(http, state, &callback.id, "请发送用户 ID", false).await?;
+    if let Some(key) = action.strip_prefix("runtime:") {
+        state
+            .pending
+            .write()
+            .await
+            .insert(user_id, crate::PendingInput::Setting(key.to_owned()));
+        answer_callback(http, state, &callback.id, "请发送新的数值", false).await?;
         send_text(
             http,
             &state.config,
             callback.message.map(|m| m.chat.id).unwrap_or(user_id),
-            "请发送用户 ID（授权可附时长，如 `123456 7d`）。发送 quit 取消。",
+            "发送新的设置值；发送 quit 取消。保存后立即生效。",
+        )
+        .await?;
+        return Ok(());
+    }
+    if let Some(key) = action.strip_prefix("toggle:") {
+        let current = state.admin.snapshot().await;
+        let raw = match key {
+            "bind_user" => (!current.signing_bind_user).to_string(),
+            "legacy_links" => (!current.allow_legacy_links).to_string(),
+            _ => {
+                answer_callback(http, state, &callback.id, "未知设置", true).await?;
+                return Ok(());
+            }
+        };
+        match state.admin.update_runtime_value(key, &raw).await {
+            Ok(_) => answer_callback(http, state, &callback.id, "设置已更新", false).await?,
+            Err(error) => {
+                answer_callback(
+                    http,
+                    state,
+                    &callback.id,
+                    &format!("更新失败：{error}"),
+                    true,
+                )
+                .await?
+            }
+        }
+        let (text, markup) = security_panel(state).await;
+        edit_panel(http, state, &callback, text, markup).await?;
+        return Ok(());
+    }
+    if let Some(rest) = action.strip_prefix("bots:") {
+        let mut parts = rest.split(':');
+        match (parts.next(), parts.next()) {
+            (Some("invite"), Some(bot_id)) => {
+                let bot_id = bot_id.parse::<i64>().context("Bot ID 无效")?;
+                state
+                    .pending
+                    .write()
+                    .await
+                    .insert(user_id, crate::PendingInput::SetWorkerTargetChat(bot_id));
+                answer_callback(
+                    http,
+                    state,
+                    &callback.id,
+                    "请发送目标群组/频道 chat_id",
+                    false,
+                )
+                .await?;
+                send_text(http, &state.config, callback.message.map(|m|m.chat.id).unwrap_or(user_id), "发送目标群组/频道的数字 chat_id。主 Bot 必须已是目标管理员；随后会生成邀请链接。发送 quit 取消。").await?;
+            }
+            (Some("promote"), Some(bot_id)) => {
+                let bot_id = bot_id.parse::<i64>().context("Bot ID 无效")?;
+                let settings = state.admin.snapshot().await;
+                let target = settings
+                    .download_bots
+                    .iter()
+                    .find(|bot| bot.bot_id == bot_id)
+                    .and_then(|bot| bot.target_chat_id)
+                    .context("请先为该 Bot 生成并设置目标邀请")?;
+                match promote_download_worker(http, state, bot_id, target).await {
+                    Ok(()) => {
+                        answer_callback(
+                            http,
+                            state,
+                            &callback.id,
+                            "Telegram 已确认该 Bot 为管理员",
+                            false,
+                        )
+                        .await?
+                    }
+                    Err(error) => {
+                        answer_callback(
+                            http,
+                            state,
+                            &callback.id,
+                            &format!("提升失败：{error}"),
+                            true,
+                        )
+                        .await?
+                    }
+                }
+                let (text, markup) = download_bots_panel(state).await;
+                edit_panel(http, state, &callback, text, markup).await?;
+            }
+            (Some("remove"), Some(bot_id)) => {
+                let bot_id = bot_id.parse::<i64>().context("Bot ID 无效")?;
+                let main_id = crate::download_bots::token_bot_id(&state.config.bot_token)?;
+                anyhow::ensure!(bot_id != main_id, "主 Bot 是唯一更新与归档入口，不可删除");
+                let _ = state.download_bots.remove_worker(bot_id).await?;
+                state.admin.remove_download_bot(bot_id).await?;
+                answer_callback(
+                    http,
+                    state,
+                    &callback.id,
+                    "分流 Bot 已停用并从活动池移除；正在进行的传输会完成。",
+                    false,
+                )
+                .await?;
+                let (text, markup) = download_bots_panel(state).await;
+                edit_panel(http, state, &callback, text, markup).await?;
+            }
+            _ => answer_callback(http, state, &callback.id, "无效的分流 Bot 操作", true).await?,
+        }
+        return Ok(());
+    }
+
+    // 管理员：对话式输入
+    if matches!(
+        action,
+        "input:authorize" | "input:revoke" | "input:worker_add" | "input:worker_remove"
+    ) {
+        let pending = match action {
+            "input:authorize" => crate::PendingInput::Authorize,
+            "input:revoke" => crate::PendingInput::Revoke,
+            "input:worker_add" => crate::PendingInput::AddDownloadBot,
+            _ => crate::PendingInput::RemoveDownloadBot,
+        };
+        state.pending.write().await.insert(user_id, pending);
+        let prompt = match action {
+            "input:authorize" => "请发送用户 ID；授权可附时长，如 123456 7d。",
+            "input:revoke" => "请发送要取消授权的用户 ID。",
+            "input:worker_add" => {
+                "请发送分流 BotFather token。令牌会存入管理员设置文件，不会回显或写入日志。"
+            }
+            _ => "请发送要删除的分流 Bot 数字 ID。",
+        };
+        answer_callback(
+            http,
+            state,
+            &callback.id,
+            "请查看私聊消息中的输入提示",
+            false,
+        )
+        .await?;
+        send_text(
+            http,
+            &state.config,
+            callback
+                .message
+                .as_ref()
+                .map(|m| m.chat.id)
+                .unwrap_or(user_id),
+            prompt,
         )
         .await?;
         return Ok(());
@@ -683,6 +1137,8 @@ async fn admin_panel(state: &AppState) -> (String, serde_json::Value) {
     let markup = serde_json::json!({"inline_keyboard": [
         [nav_button("服务开关", "admin:menu:service"), nav_button("性能配置", "admin:menu:performance")],
         [nav_button("接收类型", "admin:menu:types"), nav_button("用户授权", "admin:menu:auth")],
+        [nav_button("运行策略", "admin:menu:runtime"), nav_button("链接与配额", "admin:menu:security")],
+        [nav_button("分流 Bot", "admin:menu:bots")],
         [nav_button("返回主菜单", "admin:nav:home"), nav_button("关闭", "admin:close")],
     ]});
     (text, markup)
@@ -692,6 +1148,98 @@ async fn send_admin_menu(http: &HttpClient, state: &AppState, chat_id: i64) -> R
     let (text, markup) = admin_panel(state).await;
     send_html_with_keyboard(http, &state.config, chat_id, &text, markup).await?;
     Ok(())
+}
+
+async fn runtime_panel(state: &AppState) -> (String, serde_json::Value) {
+    let s = state.admin.snapshot().await;
+    let text = format!(
+        "<b>运行策略</b>\\n\\n最大流并发：<code>{}</code>\\n超时：<code>{}</code> 秒\\n重试：<code>{}</code>\\n分片：<code>{}</code> KiB\\n\\n点击项目并发送新值。",
+        s.stream_concurrency,
+        s.stream_timeout_sec,
+        s.stream_max_retries,
+        s.stream_chunk_size_bytes / 1024
+    );
+    let markup = serde_json::json!({"inline_keyboard": [
+        [nav_button("设置流并发", "admin:runtime:concurrency"), nav_button("设置超时", "admin:runtime:timeout")],
+        [nav_button("设置重试", "admin:runtime:retries"), nav_button("设置分片 KiB", "admin:runtime:chunk_kib")],
+        [nav_button("返回", "admin:menu:admin"), nav_button("关闭", "admin:close")],
+    ]});
+    (text, markup)
+}
+
+async fn security_panel(state: &AppState) -> (String, serde_json::Value) {
+    let s = state.admin.snapshot().await;
+    let signer = if state.config.signing_secret.is_some() {
+        "由 LINK_SIGNING_SECRET 启用"
+    } else {
+        "未启用；密钥需通过部署环境配置"
+    };
+    let text = format!(
+        "<b>链接与配额</b>\\n\\n签名：{}\\nTTL：{} 秒\\n用户绑定：{}\\n旧链接：{}\\n用户流并发：{}\\n用户上传并发：{}\\n每日上传次数：{}\\n每日上传字节：{}\\n文件保留秒数：{}\\n\\n0 表示不限额/永久保留。密钥不在聊天中显示或修改。",
+        signer,
+        s.signing_ttl_sec,
+        on_off(s.signing_bind_user),
+        on_off(s.allow_legacy_links),
+        s.per_user_stream_limit,
+        s.per_user_upload_limit,
+        s.daily_upload_count_limit,
+        s.daily_upload_bytes_limit,
+        s.file_expiry_sec
+    );
+    let markup = serde_json::json!({"inline_keyboard": [
+        [nav_button("签名 TTL", "admin:runtime:signing_ttl"), nav_button("用户绑定", "admin:toggle:bind_user")],
+        [nav_button("旧链接兼容", "admin:toggle:legacy_links"), nav_button("用户流并发", "admin:runtime:user_stream_limit")],
+        [nav_button("用户上传并发", "admin:runtime:user_upload_limit"), nav_button("每日上传次数", "admin:runtime:daily_upload_count")],
+        [nav_button("每日上传字节", "admin:runtime:daily_upload_bytes"), nav_button("文件保留秒数", "admin:runtime:file_expiry")],
+        [nav_button("返回", "admin:menu:admin"), nav_button("关闭", "admin:close")],
+    ]});
+    (text, markup)
+}
+
+async fn download_bots_panel(state: &AppState) -> (String, serde_json::Value) {
+    let settings = state.admin.snapshot().await;
+    let active_workers = state.download_bots.worker_ids().await;
+    let mut lines = vec!["<b>分流 Bot 管理</b>".to_owned(), "分流 Bot 仅处理媒体读取；主 Bot 保持唯一更新与归档入口。令牌不会显示。目标群组/频道需管理员手动让 Bot 加入。".to_owned()];
+    let mut rows = Vec::new();
+    for bot in &settings.download_bots {
+        let active = active_workers.contains(&bot.bot_id);
+        let target = bot
+            .target_chat_id
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| "未设置".into());
+        lines.push(format!(
+            "Bot <code>{}</code>：{}，目标 chat_id：<code>{}</code>",
+            bot.bot_id,
+            if active { "运行中" } else { "已停用" },
+            target
+        ));
+        rows.push(serde_json::json!([
+            nav_button(
+                "生成/更新邀请",
+                &format!("admin:bots:invite:{}", bot.bot_id)
+            ),
+            nav_button(
+                "提升为管理员",
+                &format!("admin:bots:promote:{}", bot.bot_id)
+            ),
+        ]));
+        rows.push(serde_json::json!([nav_button(
+            "删除/停用",
+            &format!("admin:bots:remove:{}", bot.bot_id)
+        )]));
+    }
+    rows.push(serde_json::json!([nav_button(
+        "添加分流 Bot",
+        "admin:input:worker_add"
+    )]));
+    rows.push(serde_json::json!([
+        nav_button("返回", "admin:menu:admin"),
+        nav_button("关闭", "admin:close")
+    ]));
+    (
+        lines.join("\\n\\n"),
+        serde_json::json!({"inline_keyboard": rows}),
+    )
 }
 
 async fn service_panel(state: &AppState) -> (String, serde_json::Value) {
@@ -1016,8 +1564,12 @@ async fn process_message(
             }
         }
         // 管理员对话式输入优先于其他处理
-        if handle_pending_input(http, state, message, owner_id).await? {
-            return Ok(());
+        if role_of(state, owner_id).await == Role::Admin {
+            if handle_pending_input(http, state, message, owner_id).await? {
+                return Ok(());
+            }
+        } else {
+            state.pending.write().await.remove(&owner_id);
         }
     }
 
@@ -1098,8 +1650,20 @@ async fn process_message(
         // 清理历史上重复转发到归档频道的消息（保留首次那条），并移除多余的索引条目
         cleanup_duplicates(http, state, &file.file_unique_id, &existing.token).await;
 
-        let download = public_link(&state.config, "download", &existing.token, owner_id);
-        let stream = public_link(&state.config, "stream", &existing.token, owner_id);
+        let download = public_link(
+            &state.config,
+            &settings,
+            "download",
+            &existing.token,
+            owner_id,
+        );
+        let stream = public_link(
+            &state.config,
+            &settings,
+            "stream",
+            &existing.token,
+            owner_id,
+        );
         let reply = format!(
             "文件名：<code>{}</code>\n文件大小：<code>{}</code>\n\n下载地址：<code>{}</code>",
             escape_html(&existing.file_name),
@@ -1122,23 +1686,25 @@ async fn process_message(
         return Ok(());
     }
 
-    let upload_permit =
-        match state
-            .auth
-            .try_reserve_upload_with_config(owner_id, file_size, &state.config)
-        {
-            Ok(permit) => permit,
-            Err(error) => {
-                let text = format!("<b>上传受限</b>：{}", escape_html(&error.to_string()));
-                let payload = serde_json::json!({
-                    "chat_id": message.chat.id,
-                    "text": text,
-                    "parse_mode": "HTML",
-                });
-                bot_api_call::<SentMessage>(http, &state.config, "sendMessage", &payload).await?;
-                return Ok(());
-            }
-        };
+    let upload_permit = match state.auth.try_reserve_upload_with_limits(
+        owner_id,
+        file_size,
+        settings.per_user_upload_limit,
+        settings.daily_upload_count_limit,
+        settings.daily_upload_bytes_limit,
+    ) {
+        Ok(permit) => permit,
+        Err(error) => {
+            let text = format!("<b>上传受限</b>：{}", escape_html(&error.to_string()));
+            let payload = serde_json::json!({
+                "chat_id": message.chat.id,
+                "text": text,
+                "parse_mode": "HTML",
+            });
+            bot_api_call::<SentMessage>(http, &state.config, "sendMessage", &payload).await?;
+            return Ok(());
+        }
+    };
     let token_full = make_hash(&file_name, file_size, &mime_type, &file.file_unique_id);
     let reservation = state
         .index
@@ -1178,15 +1744,15 @@ async fn process_message(
         source_chat_id: message.chat.id,
         source_message_id: message.message_id,
         file_id: file.file_id.clone(),
-        expires_at: (state.config.file_expiry_sec > 0).then(|| {
-            unix_now().saturating_add(state.config.file_expiry_sec.min(i64::MAX as u64) as i64)
+        expires_at: (settings.file_expiry_sec > 0).then(|| {
+            unix_now().saturating_add(settings.file_expiry_sec.min(i64::MAX as u64) as i64)
         }),
     };
     reservation.commit(entry).await?;
     upload_permit.commit();
     // 下载链接只使用随机 hash，文件名由服务端 Content-Disposition 自动识别
-    let download = public_link(&state.config, "download", &token, owner_id);
-    let stream = public_link(&state.config, "stream", &token, owner_id);
+    let download = public_link(&state.config, &settings, "download", &token, owner_id);
+    let stream = public_link(&state.config, &settings, "stream", &token, owner_id);
     let mut reply = format!(
         "文件名：<code>{}</code>\n文件大小：<code>{}</code>\n\n下载地址：<code>{}</code>",
         escape_html(&file_name),
@@ -1330,9 +1896,15 @@ fn unix_now() -> i64 {
         .unwrap_or_default()
 }
 
-fn public_link(config: &Config, kind: &str, token: &str, user_id: i64) -> String {
+fn public_link(
+    config: &Config,
+    settings: &AdminSettings,
+    kind: &str,
+    token: &str,
+    user_id: i64,
+) -> String {
     let base = format!("{}/{}/{}", config.public_url, kind, token);
-    let Some(signer) = LinkSigner::from_config(config) else {
+    let Some(signer) = LinkSigner::from_settings(config.signing_secret.as_deref(), settings) else {
         return base;
     };
     match signer.issue(token, Some(user_id)) {
@@ -1352,6 +1924,12 @@ fn public_link(config: &Config, kind: &str, token: &str, user_id: i64) -> String
 
 async fn send_text(http: &HttpClient, config: &Config, chat_id: i64, text: &str) -> Result<()> {
     let payload = serde_json::json!({"chat_id": chat_id, "text": text});
+    bot_api_call::<SentMessage>(http, config, "sendMessage", &payload).await?;
+    Ok(())
+}
+
+async fn send_html(http: &HttpClient, config: &Config, chat_id: i64, text: &str) -> Result<()> {
+    let payload = serde_json::json!({"chat_id": chat_id, "text": text, "parse_mode": "HTML", "disable_web_page_preview": true});
     bot_api_call::<SentMessage>(http, config, "sendMessage", &payload).await?;
     Ok(())
 }

@@ -14,15 +14,22 @@ use grammers_session::{
     storages::SqliteSession,
     types::{PeerId, PeerKind, PeerRef},
 };
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock, watch};
 use tracing::{info, warn};
 
 use crate::store::FileEntry;
 
 #[derive(Clone)]
 pub struct DownloadBotPool {
-    workers: Arc<Vec<Arc<DownloadWorker>>>,
+    workers: Arc<RwLock<Vec<Arc<DownloadWorker>>>>,
     next: Arc<AtomicUsize>,
+    next_worker_id: Arc<AtomicUsize>,
+    api_id: i32,
+    api_hash: Arc<String>,
+    session_path: Arc<PathBuf>,
+    channel_id: PeerId,
+    channel_username: Option<String>,
+    mutation_lock: Arc<Mutex<()>>,
 }
 
 pub struct DownloadWorker {
@@ -32,6 +39,8 @@ pub struct DownloadWorker {
     channel_peer: Arc<RwLock<Option<PeerRef>>>,
     available: AtomicBool,
     active: AtomicUsize,
+    bot_id: i64,
+    shutdown: watch::Sender<bool>,
 }
 
 pub struct DownloadLease {
@@ -64,6 +73,7 @@ impl DownloadBotPool {
         } else {
             warn!("主 Bot 暂无带访问权限的归档频道引用，历史归档媒体将在频道引用预热后可用");
         }
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let main = Arc::new(DownloadWorker {
             index: 0,
             label: "main".to_owned(),
@@ -71,12 +81,15 @@ impl DownloadBotPool {
             channel_peer: Arc::new(RwLock::new(main_channel_peer)),
             available: AtomicBool::new(true),
             active: AtomicUsize::new(0),
+            bot_id: 0,
+            shutdown: shutdown_tx,
         });
         spawn_peer_cache(
             main.clone(),
             main_updates,
             channel_id,
             log_channel_username.map(str::to_owned),
+            shutdown_rx,
         );
 
         let mut workers = vec![main];
@@ -103,18 +116,80 @@ impl DownloadBotPool {
             workers.push(worker);
         }
         Ok(Self {
-            workers: Arc::new(workers),
+            workers: Arc::new(RwLock::new(workers)),
             next: Arc::new(AtomicUsize::new(0)),
+            next_worker_id: Arc::new(AtomicUsize::new(sub_tokens.len() + 1)),
+            api_id,
+            api_hash: Arc::new(api_hash.to_owned()),
+            session_path: Arc::new(session_path.to_path_buf()),
+            channel_id,
+            channel_username: log_channel_username.map(str::to_owned),
+            mutation_lock: Arc::new(Mutex::new(())),
         })
     }
 
-    pub fn len(&self) -> usize {
-        self.workers.len()
+    pub async fn len(&self) -> usize {
+        self.workers.read().await.len()
+    }
+
+    pub async fn worker_ids(&self) -> Vec<i64> {
+        self.workers
+            .read()
+            .await
+            .iter()
+            .filter(|worker| worker.bot_id != 0)
+            .map(|worker| worker.bot_id)
+            .collect()
+    }
+
+    pub async fn add_worker(&self, token: &str) -> Result<i64> {
+        let _mutation = self.mutation_lock.lock().await;
+        let bot_id = token_bot_id(token)?;
+        {
+            let workers = self.workers.read().await;
+            ensure!(
+                !workers.iter().any(|worker| worker.bot_id == bot_id),
+                "该分流 Bot 已存在"
+            );
+        }
+        let index = self.next_worker_id.fetch_add(1, Ordering::AcqRel);
+        let session_path = worker_session_path(&self.session_path, token);
+        let worker = connect_worker(
+            index,
+            token,
+            self.api_id,
+            &self.api_hash,
+            &session_path,
+            self.channel_id,
+            self.channel_username.as_deref(),
+        )
+        .await?;
+        let mut workers = self.workers.write().await;
+        ensure!(
+            !workers.iter().any(|existing| existing.bot_id == bot_id),
+            "该分流 Bot 已由并发操作添加"
+        );
+        workers.push(worker);
+        Ok(bot_id)
+    }
+
+    pub async fn remove_worker(&self, bot_id: i64) -> Result<bool> {
+        let _mutation = self.mutation_lock.lock().await;
+        let mut workers = self.workers.write().await;
+        let Some(position) = workers.iter().position(|worker| worker.bot_id == bot_id) else {
+            return Ok(false);
+        };
+        ensure!(workers[position].index != 0, "主 Bot 媒体工作器不可删除");
+        let worker = workers.remove(position);
+        worker.available.store(false, Ordering::Release);
+        worker.shutdown.send_replace(true);
+        Ok(true)
     }
 
     pub async fn ready_len(&self) -> usize {
+        let workers = self.workers.read().await;
         let mut ready = 0;
-        for worker in self.workers.iter() {
+        for worker in workers.iter() {
             if worker.available.load(Ordering::Acquire)
                 && (worker.index == 0 || worker.channel_peer.read().await.is_some())
             {
@@ -125,14 +200,15 @@ impl DownloadBotPool {
     }
 
     pub async fn acquire(&self, entry: &FileEntry) -> Option<DownloadLease> {
-        let len = self.workers.len();
+        let workers = self.workers.read().await;
+        let len = workers.len();
         if len == 0 {
             return None;
         }
         let start = self.next.fetch_add(1, Ordering::Relaxed) % len;
         let mut selected: Option<Arc<DownloadWorker>> = None;
         for step in 0..len {
-            let worker = &self.workers[(start + step) % len];
+            let worker = &workers[(start + step) % len];
             if !worker.can_serve(entry).await {
                 continue;
             }
@@ -267,6 +343,7 @@ async fn connect_worker(
             "子 Bot 暂无归档频道引用，等待归档频道更新预热"
         );
     }
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let worker = Arc::new(DownloadWorker {
         index,
         label: format!("sub-{index}"),
@@ -274,6 +351,8 @@ async fn connect_worker(
         channel_peer: Arc::new(RwLock::new(channel_peer)),
         available: AtomicBool::new(true),
         active: AtomicUsize::new(0),
+        bot_id: actual_bot_id,
+        shutdown: shutdown_tx,
     });
     let update_stream = client
         .stream_updates(updates, UpdatesConfiguration { catch_up: true })
@@ -284,6 +363,7 @@ async fn connect_worker(
         update_stream,
         channel_id,
         channel_username.map(str::to_owned),
+        shutdown_rx,
     );
     info!(
         worker = index,
@@ -380,6 +460,7 @@ fn spawn_peer_cache(
     mut stream: grammers_client::client::UpdateStream,
     channel_id: PeerId,
     channel_username: Option<String>,
+    mut shutdown: watch::Receiver<bool>,
 ) {
     tokio::spawn(async move {
         if let Err(error) = stream.sync_update_state().await {
@@ -389,6 +470,12 @@ fn spawn_peer_cache(
         sync_tick.tick().await;
         loop {
             let result = tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                    continue;
+                }
                 _ = sync_tick.tick() => {
                     if let Err(error) = stream.sync_update_state().await {
                         warn!(worker = worker.index, %error, "同步媒体工作器更新状态失败");

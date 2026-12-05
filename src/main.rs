@@ -8,7 +8,7 @@ mod metrics;
 mod store;
 mod streaming;
 
-use admin::{AdminControl, AdminSettings};
+use admin::{AdminControl, AdminSettings, ManagedDownloadBot};
 use anyhow::{Context, Result, ensure};
 use auth::AuthControl;
 use config::Config;
@@ -32,6 +32,14 @@ pub enum PendingInput {
     Authorize,
     /// 取消授权
     Revoke,
+    /// 管理员设置，随后输入对应值
+    Setting(String),
+    /// 新分流 Bot 的令牌
+    AddDownloadBot,
+    /// 输入目标群组/频道 chat_id
+    SetWorkerTargetChat(i64),
+    /// 删除分流 Bot ID
+    RemoveDownloadBot,
 }
 
 #[derive(Clone)]
@@ -47,14 +55,58 @@ pub struct AppState {
     pub pending: Arc<RwLock<HashMap<i64, PendingInput>>>,
 }
 
+#[cfg(unix)]
+fn restrict_process_file_creation() {
+    unsafe extern "C" {
+        fn umask(mask: u32) -> u32;
+    }
+
+    // Persisted admin settings contain Bot credentials; default every newly created file to owner-only.
+    let _previous_mask = unsafe { umask(0o077) };
+}
+
+#[cfg(not(unix))]
+fn restrict_process_file_creation() {}
+
+#[cfg(unix)]
+async fn secure_admin_settings_file(path: &std::path::Path) -> Result<()> {
+    use std::{fs::Permissions, os::unix::fs::PermissionsExt};
+
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(metadata) => {
+            ensure!(
+                metadata.file_type().is_file(),
+                "管理员设置路径必须是普通文件"
+            );
+            tokio::fs::set_permissions(path, Permissions::from_mode(0o600))
+                .await
+                .with_context(|| format!("限制管理员设置文件权限失败：{}", path.display()))?;
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => {
+            Err(error).with_context(|| format!("读取管理员设置文件状态失败：{}", path.display()))
+        }
+    }
+}
+
+#[cfg(not(unix))]
+async fn secure_admin_settings_file(_path: &std::path::Path) -> Result<()> {
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    restrict_process_file_creation();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
     let config = Arc::new(Config::from_env()?);
+    secure_admin_settings_file(&config.admin_settings_path).await?;
+    let admin_settings_tmp = config.admin_settings_path.with_extension("json.tmp");
+    secure_admin_settings_file(&admin_settings_tmp).await?;
     if config.public_url_is_loopback() {
         tracing::warn!(
             public_url = %config.public_url,
@@ -116,10 +168,73 @@ async fn main() -> Result<()> {
         )
         .await
         .map_err(|error| anyhow::anyhow!("启动主 Bot 媒体工作器更新流失败：{error}"))?;
+    let defaults = AdminSettings {
+        stream_concurrency: config.stream_concurrency,
+        stream_timeout_sec: config.stream_timeout.as_secs(),
+        stream_max_retries: config.stream_max_retries,
+        stream_chunk_size_bytes: config.stream_chunk_size_bytes,
+        signing_ttl_sec: config.signing_ttl_sec,
+        signing_bind_user: config.signing_bind_user,
+        allow_legacy_links: config.allow_legacy_links,
+        per_user_stream_limit: config.per_user_stream_limit,
+        per_user_upload_limit: config.per_user_upload_limit,
+        daily_upload_count_limit: config.daily_upload_count_limit,
+        daily_upload_bytes_limit: config.daily_upload_bytes_limit,
+        file_expiry_sec: config.file_expiry_sec,
+        ..AdminSettings::default()
+    };
+    secure_admin_settings_file(&config.admin_settings_path).await?;
+    let admin = AdminControl::open(config.admin_settings_path.clone(), defaults).await?;
+    let effective_settings = admin.snapshot().await;
+    let mut configured_workers = Vec::new();
+    let mut known_worker_ids = std::collections::HashSet::new();
+    for bot in &effective_settings.download_bots {
+        if effective_settings
+            .disabled_download_bot_ids
+            .contains(&bot.bot_id)
+        {
+            continue;
+        }
+        let token_id = crate::download_bots::token_bot_id(&bot.token)?;
+        ensure!(
+            token_id == bot.bot_id,
+            "管理员设置中的分流 Bot ID 与令牌身份不匹配"
+        );
+        if known_worker_ids.insert(bot.bot_id) {
+            configured_workers.push(bot.token.clone());
+        }
+    }
+    for token in &config.download_bot_tokens {
+        let bot_id = crate::download_bots::token_bot_id(token)?;
+        if !effective_settings
+            .disabled_download_bot_ids
+            .contains(&bot_id)
+            && known_worker_ids.insert(bot_id)
+        {
+            configured_workers.push(token.clone());
+        }
+    }
+    let persisted_worker_ids = effective_settings
+        .download_bots
+        .iter()
+        .map(|bot| bot.bot_id)
+        .collect::<std::collections::HashSet<_>>();
+    for token in &configured_workers {
+        let bot_id = crate::download_bots::token_bot_id(token)?;
+        if !persisted_worker_ids.contains(&bot_id) {
+            admin
+                .upsert_download_bot(ManagedDownloadBot {
+                    bot_id,
+                    token: token.clone(),
+                    target_chat_id: None,
+                })
+                .await?;
+        }
+    }
     let download_bots = DownloadBotPool::new(
         client.clone(),
         main_update_stream,
-        &config.download_bot_tokens,
+        &configured_workers,
         config.api_id,
         &config.api_hash,
         &config.session_path,
@@ -127,7 +242,7 @@ async fn main() -> Result<()> {
         config.log_channel_username.as_deref(),
     )
     .await?;
-    let media_workers = download_bots.len();
+    let media_workers = download_bots.len().await;
     let media_workers_ready = download_bots.ready_len().await;
     info!(
         media_workers,
@@ -173,17 +288,6 @@ async fn main() -> Result<()> {
             }
         }
     });
-    let admin = AdminControl::open(
-        config.admin_settings_path.clone(),
-        AdminSettings {
-            stream_concurrency: config.stream_concurrency,
-            stream_timeout_sec: config.stream_timeout.as_secs(),
-            stream_max_retries: config.stream_max_retries,
-            stream_chunk_size_bytes: config.stream_chunk_size_bytes,
-            ..AdminSettings::default()
-        },
-    )
-    .await?;
     let effective_settings = admin.snapshot().await;
     info!(
         source = admin.settings_source(),

@@ -127,7 +127,7 @@ async fn metrics_get(State(state): State<AppState>) -> Response<Body> {
     state.metrics.record_endpoint(Endpoint::Metrics);
     let text = state.metrics.render(
         state.stream_active.load(Ordering::Acquire) as u64,
-        state.download_bots.len(),
+        state.download_bots.len().await,
     );
     let mut response = Response::new(Body::from(text));
     response.headers_mut().insert(
@@ -231,7 +231,8 @@ async fn serve(
         state.metrics.record_error(ErrorKind::NotFound);
         return finish_response(empty(StatusCode::NOT_FOUND), &state.metrics);
     };
-    let signer = LinkSigner::from_config(&state.config);
+    let settings = state.admin.snapshot().await;
+    let signer = LinkSigner::from_settings(state.config.signing_secret.as_deref(), &settings);
     let user_id = query
         .uid
         .as_deref()
@@ -254,7 +255,6 @@ async fn serve(
             }
         }
     }
-    let settings = state.admin.snapshot().await;
     if settings.paused {
         warn!(token = %token, "服务处于暂停状态，拒绝流式请求");
         state.metrics.record_error(ErrorKind::Paused);
@@ -334,7 +334,7 @@ async fn serve(
 
     let user_permit = match state
         .auth
-        .try_acquire_stream_with_config(entry.owner_id, &state.config)
+        .try_acquire_stream_with_limits(entry.owner_id, settings.per_user_stream_limit)
     {
         Ok(permit) => permit,
         Err(error) => {
