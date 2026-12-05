@@ -1,15 +1,22 @@
-use crate::{AppState, store::FileEntry};
+use crate::{
+    AppState,
+    auth::{LinkError, LinkSigner, LinkVerification, StreamPermit as UserStreamPermit},
+    metrics::{Backend, Endpoint, ErrorKind, Metrics},
+    store::FileEntry,
+};
 use async_stream::stream;
 use axum::{
     Router,
     body::Body,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, HeaderValue, Method, Response, StatusCode, header},
     routing::get,
 };
 use bytes::Bytes;
+use futures_util::StreamExt as _;
 use grammers_client::{media::Media, message::Message};
 use grammers_session::types::{PeerId, PeerRef};
+use serde::Deserialize;
 use std::{
     io,
     sync::{
@@ -23,22 +30,54 @@ use tracing::{error, info, warn};
 
 struct StreamPermit(Arc<AtomicUsize>);
 
+struct StreamPermits {
+    _global: StreamPermit,
+    _user: UserStreamPermit,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct StreamQuery {
+    expires: Option<String>,
+    sig: Option<String>,
+    #[serde(alias = "user_id")]
+    uid: Option<String>,
+}
+
 struct TransferMetrics {
     token: String,
     worker: String,
     worker_index: usize,
+    backend: Backend,
+    metrics: Arc<Metrics>,
     started: std::time::Instant,
     bytes: u64,
+    first_byte_recorded: bool,
 }
 
 impl TransferMetrics {
-    fn new(token: String, worker: String, worker_index: usize) -> Self {
+    fn new(
+        token: String,
+        worker: String,
+        worker_index: usize,
+        backend: Backend,
+        metrics: Arc<Metrics>,
+    ) -> Self {
         Self {
             token,
             worker,
             worker_index,
+            backend,
+            metrics,
             started: std::time::Instant::now(),
             bytes: 0,
+            first_byte_recorded: false,
+        }
+    }
+
+    fn observe_first_byte(&mut self) {
+        if !self.first_byte_recorded {
+            self.first_byte_recorded = true;
+            self.metrics.record_first_byte(self.started.elapsed());
         }
     }
 }
@@ -56,6 +95,8 @@ impl Drop for TransferMetrics {
             average_bytes_per_sec = (self.bytes as f64 / seconds) as u64,
             "媒体传输结束"
         );
+        self.metrics
+            .record_transfer(self.backend, self.bytes, elapsed);
     }
 }
 
@@ -77,91 +118,152 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/stream/{token}", get(stream_get).head(stream_head))
         .route("/download/{token}", get(download_get).head(download_head))
+        .route("/metrics", get(metrics_get))
         .route("/health", get(|| async { "ok" }))
         .with_state(state)
+}
+
+async fn metrics_get(State(state): State<AppState>) -> Response<Body> {
+    state.metrics.record_endpoint(Endpoint::Metrics);
+    let text = state.metrics.render(
+        state.stream_active.load(Ordering::Acquire) as u64,
+        state.download_bots.len(),
+    );
+    let mut response = Response::new(Body::from(text));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+    );
+    finish_response(response, &state.metrics)
+}
+
+fn finish_response(response: Response<Body>, metrics: &Metrics) -> Response<Body> {
+    metrics.record_http_status(response.status().as_u16());
+    response
 }
 
 async fn stream_head(
     State(state): State<AppState>,
     Path(token): Path<String>,
+    Query(query): Query<StreamQuery>,
     headers: HeaderMap,
 ) -> Response<Body> {
-    serve(state, token, headers, Method::HEAD, false).await
+    serve(state, token, query, headers, Method::HEAD, false).await
 }
 async fn stream_get(
     State(state): State<AppState>,
     Path(token): Path<String>,
+    Query(query): Query<StreamQuery>,
     headers: HeaderMap,
 ) -> Response<Body> {
-    serve(state, token, headers, Method::GET, false).await
+    serve(state, token, query, headers, Method::GET, false).await
 }
 async fn download_head(
     State(state): State<AppState>,
     Path(token): Path<String>,
+    Query(query): Query<StreamQuery>,
     headers: HeaderMap,
 ) -> Response<Body> {
-    serve(state, token, headers, Method::HEAD, true).await
+    serve(state, token, query, headers, Method::HEAD, true).await
 }
 
 async fn download_get(
     State(state): State<AppState>,
     Path(token): Path<String>,
+    Query(query): Query<StreamQuery>,
     headers: HeaderMap,
 ) -> Response<Body> {
-    serve(state, token, headers, Method::GET, true).await
+    serve(state, token, query, headers, Method::GET, true).await
 }
 
 async fn stream_named_head(
     State(state): State<AppState>,
     Path((token, _filename)): Path<(String, String)>,
+    Query(query): Query<StreamQuery>,
     headers: HeaderMap,
 ) -> Response<Body> {
-    serve(state, token, headers, Method::HEAD, false).await
+    serve(state, token, query, headers, Method::HEAD, false).await
 }
 
 async fn stream_named_get(
     State(state): State<AppState>,
     Path((token, _filename)): Path<(String, String)>,
+    Query(query): Query<StreamQuery>,
     headers: HeaderMap,
 ) -> Response<Body> {
-    serve(state, token, headers, Method::GET, false).await
+    serve(state, token, query, headers, Method::GET, false).await
 }
 
 async fn download_named_head(
     State(state): State<AppState>,
     Path((token, _filename)): Path<(String, String)>,
+    Query(query): Query<StreamQuery>,
     headers: HeaderMap,
 ) -> Response<Body> {
-    serve(state, token, headers, Method::HEAD, true).await
+    serve(state, token, query, headers, Method::HEAD, true).await
 }
 
 async fn download_named_get(
     State(state): State<AppState>,
     Path((token, _filename)): Path<(String, String)>,
+    Query(query): Query<StreamQuery>,
     headers: HeaderMap,
 ) -> Response<Body> {
-    serve(state, token, headers, Method::GET, true).await
+    serve(state, token, query, headers, Method::GET, true).await
 }
 
 async fn serve(
     state: AppState,
     token: String,
+    query: StreamQuery,
     headers: HeaderMap,
     method: Method,
     attachment: bool,
 ) -> Response<Body> {
+    let endpoint = if attachment {
+        Endpoint::Download
+    } else {
+        Endpoint::Stream
+    };
+    state.metrics.record_endpoint(endpoint);
     let Some(entry) = state.index.get(&token).await else {
         warn!(%token, "索引中不存在该 token");
-        return empty(StatusCode::NOT_FOUND);
+        state.metrics.record_error(ErrorKind::NotFound);
+        return finish_response(empty(StatusCode::NOT_FOUND), &state.metrics);
     };
+    let signer = LinkSigner::from_config(&state.config);
+    let user_id = query
+        .uid
+        .as_deref()
+        .and_then(|value| value.parse::<i64>().ok());
+    if let Some(signer) = signer {
+        match signer.verify(
+            &token,
+            query.expires.as_deref(),
+            query.sig.as_deref(),
+            user_id,
+        ) {
+            Ok(LinkVerification::Valid | LinkVerification::Legacy) => {}
+            Err(error) => {
+                state.metrics.record_error(match error {
+                    LinkError::Expired | LinkError::InvalidExpiry => ErrorKind::ExpiredLink,
+                    _ => ErrorKind::Unauthorized,
+                });
+                warn!(%token, %error, "拒绝无效或过期的签名链接");
+                return finish_response(empty(link_error_status(error)), &state.metrics);
+            }
+        }
+    }
     let settings = state.admin.snapshot().await;
     if settings.paused {
         warn!(token = %token, "服务处于暂停状态，拒绝流式请求");
-        return empty(StatusCode::SERVICE_UNAVAILABLE);
+        state.metrics.record_error(ErrorKind::Paused);
+        return finish_response(empty(StatusCode::SERVICE_UNAVAILABLE), &state.metrics);
     }
     if (attachment && !settings.download_enabled) || (!attachment && !settings.stream_enabled) {
         warn!(token = %token, attachment, "对应的播放/下载功能已被管理员关闭");
-        return empty(StatusCode::NOT_FOUND);
+        state.metrics.record_error(ErrorKind::Disabled);
+        return finish_response(empty(StatusCode::NOT_FOUND), &state.metrics);
     }
     let size = entry.file_size;
     let range = match parse_range(headers.get(header::RANGE), size) {
@@ -171,7 +273,9 @@ async fn serve(
             if let Ok(value) = HeaderValue::from_str(&format!("bytes */{size}")) {
                 response.headers_mut().insert(header::CONTENT_RANGE, value);
             }
-            return response;
+            state.metrics.record_invalid_range();
+            state.metrics.record_error(ErrorKind::InvalidRange);
+            return finish_response(response, &state.metrics);
         }
     };
     let (start, end, partial) = range
@@ -202,6 +306,7 @@ async fn serve(
         if let Ok(value) = HeaderValue::from_str(&format!("bytes {start}-{end}/{size}")) {
             headers_out.insert(header::CONTENT_RANGE, value);
         }
+        state.metrics.record_range(content_length);
     }
     let disposition = if attachment { "attachment" } else { "inline" };
     headers_out.insert(
@@ -209,52 +314,126 @@ async fn serve(
         HeaderValue::from_str(&content_disposition(disposition, &entry.file_name))
             .unwrap_or(HeaderValue::from_static("inline")),
     );
+    let range_label = if partial {
+        format!("bytes={start}-{end}")
+    } else {
+        format!("bytes=0-{}", size.saturating_sub(1))
+    };
+    headers_out.insert(
+        "x-tgfs-range",
+        HeaderValue::from_str(&range_label).unwrap_or(HeaderValue::from_static("bytes=0-0")),
+    );
+    headers_out.insert(
+        "x-tgfs-chunk-size",
+        HeaderValue::from_str(&settings.stream_chunk_size_bytes.to_string())
+            .unwrap_or(HeaderValue::from_static("0")),
+    );
     if method == Method::HEAD || content_length == 0 {
-        return response;
+        return finish_response(response, &state.metrics);
     }
 
-    let permit = match acquire_stream_permit(&state.stream_active, settings.stream_concurrency) {
-        Some(permit) => permit,
-        None => return empty(StatusCode::SERVICE_UNAVAILABLE),
+    let user_permit = match state
+        .auth
+        .try_acquire_stream_with_config(entry.owner_id, &state.config)
+    {
+        Ok(permit) => permit,
+        Err(error) => {
+            warn!(token = %entry.token, %error, "用户流式并发已达上限");
+            state.metrics.record_error(ErrorKind::Busy);
+            return finish_response(empty(StatusCode::TOO_MANY_REQUESTS), &state.metrics);
+        }
     };
-    let permit = if !entry.file_id.is_empty() && entry.file_size <= BOT_API_MAX {
-        match serve_via_bot_api(&state, &entry, start, end, partial, permit).await {
-            Ok(body) => {
-                *response.body_mut() = body;
+    let global_permit =
+        match acquire_stream_permit(&state.stream_active, settings.stream_concurrency) {
+            Some(permit) => permit,
+            None => {
+                drop(user_permit);
+                state.metrics.record_error(ErrorKind::Busy);
+                return finish_response(empty(StatusCode::SERVICE_UNAVAILABLE), &state.metrics);
+            }
+        };
+    let permits = StreamPermits {
+        _global: global_permit,
+        _user: user_permit,
+    };
+    let mtproto = entry.file_id.is_empty() || entry.file_size > BOT_API_MAX;
+    if !mtproto {
+        match serve_via_bot_api(&state, &entry, start, end, partial).await {
+            Ok(upstream_body) => {
+                state.metrics.record_backend(Backend::BotApi);
+                response
+                    .headers_mut()
+                    .insert("x-tgfs-backend", HeaderValue::from_static("bot-api"));
+                let metrics = Arc::clone(&state.metrics);
+                let output = async_stream::stream! {
+                    let mut stream = upstream_body.into_data_stream();
+                    let started = std::time::Instant::now();
+                    let mut bytes = 0u64;
+                    let mut first = true;
+                    let _permits = permits;
+                    while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
+                        match chunk {
+                            Ok(data) => {
+                                if first {
+                                    first = false;
+                                    metrics.record_first_byte(started.elapsed());
+                                }
+                                bytes = bytes.saturating_add(data.len() as u64);
+                                yield Ok::<Bytes, io::Error>(data);
+                            }
+                            Err(error) => {
+                                metrics.record_error(ErrorKind::Backend);
+                                yield Err(io::Error::other(error.to_string()));
+                                break;
+                            }
+                        }
+                    }
+                    metrics.record_transfer(Backend::BotApi, bytes, started.elapsed());
+                };
+                *response.body_mut() = Body::from_stream(output);
+                state.metrics.record_http_status(response.status().as_u16());
                 info!(token = %entry.token, start, end, partial, "已通过 Bot API 开始传输");
                 return response;
             }
             Err(error) => {
                 warn!(token = %entry.token, %error, "Bot API 下载失败，回退到 MTProto");
+                state.metrics.record_bot_api_fallback();
+                state.metrics.record_error(ErrorKind::Backend);
             }
         }
-        match acquire_stream_permit(&state.stream_active, settings.stream_concurrency) {
-            Some(permit) => permit,
-            None => return empty(StatusCode::SERVICE_UNAVAILABLE),
-        }
-    } else {
-        permit
-    };
+    }
+    let backend = Backend::MtProto;
+    state.metrics.record_backend(backend);
+    response
+        .headers_mut()
+        .insert("x-tgfs-backend", HeaderValue::from_static("mtproto"));
     let lease = match state.download_bots.acquire(&entry).await {
         Some(lease) => lease,
-        None => return empty(StatusCode::SERVICE_UNAVAILABLE),
+        None => {
+            drop(permits);
+            state.metrics.record_error(ErrorKind::Busy);
+            return finish_response(empty(StatusCode::SERVICE_UNAVAILABLE), &state.metrics);
+        }
     };
     let client = lease.client().clone();
     let worker_index = lease.index();
     let worker_label = lease.label().to_owned();
     let Some((mut read_peer, mut read_message_id)) = lease.source(&entry).await else {
-        return empty(StatusCode::SERVICE_UNAVAILABLE);
+        drop((permits, lease));
+        state.metrics.record_error(ErrorKind::Busy);
+        return finish_response(empty(StatusCode::SERVICE_UNAVAILABLE), &state.metrics);
     };
     info!(token = %entry.token, worker = %worker_label, start, end, partial, "开始流式传输");
     let notify_state = state.clone();
+    let metrics_ref = Arc::clone(&state.metrics);
     let max_retries = settings.stream_max_retries;
     let stream_timeout = Duration::from_secs(settings.stream_timeout_sec.max(1));
     let chunk_size = settings.stream_chunk_size_bytes;
     let entry = Arc::new(entry);
     let output = stream! {
-        let _permit = permit;
+        let _permits = permits;
         let _lease = lease;
-        let mut metrics = TransferMetrics::new(entry.token.clone(), worker_label.clone(), worker_index);
+        let mut metrics = TransferMetrics::new(entry.token.clone(), worker_label.clone(), worker_index, backend, metrics_ref.clone());
         let mut offset = start;
         let mut retries = 0usize;
         let mut repaired = false;
@@ -298,10 +477,12 @@ async fn serve(
                             let reason = format!("获取归档媒体失败：{error}");
                             error!(token = %entry.token, worker = %worker_label, message_id = read_message_id, %reason, "流式读取终止");
                             notify_owner(&notify_state, &entry, &reason).await;
+                            metrics_ref.record_error(ErrorKind::Stream);
                             yield Err::<Bytes, io::Error>(io::Error::other(reason));
                             break;
                         }
                         retries += 1;
+                        metrics_ref.record_mtproto_chunk_retry();
                         warn!(%error, token = %entry.token, worker = %worker_label, attempt = retries, "获取 Telegram 媒体信息失败，正在重试");
                         tokio::time::sleep(backoff(retries)).await;
                         continue;
@@ -311,10 +492,12 @@ async fn serve(
                             let reason = "Telegram 媒体信息请求超时".to_owned();
                             error!(token = %entry.token, worker = %worker_label, message_id = read_message_id, %reason, "流式读取终止");
                             notify_owner(&notify_state, &entry, &reason).await;
+                            metrics_ref.record_error(ErrorKind::Stream);
                             yield Err::<Bytes, io::Error>(io::Error::new(io::ErrorKind::TimedOut, reason));
                             break;
                         }
                         retries += 1;
+                        metrics_ref.record_mtproto_chunk_retry();
                         tokio::time::sleep(backoff(retries)).await;
                         continue;
                     }
@@ -326,6 +509,7 @@ async fn serve(
                     let reason = "归档消息中没有可下载的媒体";
                     error!(token = %entry.token, worker = %worker_label, message_id = read_message_id, reason, "流式读取终止");
                     notify_owner(&notify_state, &entry, reason).await;
+                    metrics_ref.record_error(ErrorKind::Stream);
                     yield Err::<Bytes, io::Error>(io::Error::other(reason));
                     break;
                 }
@@ -339,6 +523,7 @@ async fn serve(
             let mut first = true;
             let mut download_error = None;
             loop {
+                metrics_ref.record_mtproto_chunk_request();
                 match timeout(stream_timeout, iter.next()).await {
                     Ok(Ok(Some(mut chunk))) => {
                         retries = 0;
@@ -357,6 +542,7 @@ async fn serve(
                         if chunk.len() > remaining { chunk.truncate(remaining); }
                         offset += chunk.len() as u64;
                         metrics.bytes += chunk.len() as u64;
+                        metrics.observe_first_byte();
                         yield Ok::<Bytes, io::Error>(Bytes::from(chunk));
                         if offset > end { break; }
                     }
@@ -380,10 +566,12 @@ async fn serve(
                     let reason = format!("Telegram 媒体下载失败：{error}");
                     error!(token = %entry.token, worker = %worker_label, message_id = read_message_id, offset, %reason, "流式读取终止");
                     notify_owner(&notify_state, &entry, &reason).await;
+                    metrics_ref.record_error(ErrorKind::Stream);
                     yield Err::<Bytes, io::Error>(io::Error::other(reason));
                     break;
                 }
                 retries += 1;
+                metrics_ref.record_mtproto_chunk_retry();
                 warn!(token = %entry.token, worker = %worker_label, offset, attempt = retries, %error, "Telegram 媒体下载失败，正在重试");
                 tokio::time::sleep(backoff(retries)).await;
                 continue;
@@ -391,12 +579,21 @@ async fn serve(
             let reason = "Telegram 返回的数据少于索引记录的文件大小";
             error!(token = %entry.token, worker = %worker_label, message_id = read_message_id, offset, reason, "流式读取终止");
             notify_owner(&notify_state, &entry, reason).await;
+            metrics_ref.record_error(ErrorKind::Stream);
             yield Err::<Bytes, io::Error>(io::Error::new(io::ErrorKind::UnexpectedEof, reason));
             break;
         }
     };
     *response.body_mut() = Body::from_stream(output);
+    state.metrics.record_http_status(response.status().as_u16());
     response
+}
+
+fn link_error_status(error: LinkError) -> StatusCode {
+    match error {
+        LinkError::Expired => StatusCode::GONE,
+        _ => StatusCode::UNAUTHORIZED,
+    }
 }
 
 fn backoff(attempt: usize) -> Duration {
@@ -551,7 +748,6 @@ async fn serve_via_bot_api(
     start: u64,
     end: u64,
     partial: bool,
-    permit: StreamPermit,
 ) -> anyhow::Result<Body> {
     let api = format!(
         "https://api.telegram.org/bot{}/getFile",
@@ -631,20 +827,9 @@ async fn serve_via_bot_api(
             expected_len
         );
     }
-    let chunks = async_stream::stream! {
-        let _permit = permit;
-        let mut stream = upstream.bytes_stream();
-        while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
-            match chunk {
-                Ok(bytes) => yield Ok::<Bytes, io::Error>(bytes),
-                Err(error) => {
-                    yield Err(io::Error::other(error.to_string()));
-                    break;
-                }
-            }
-        }
-    };
-    Ok(Body::from_stream(chunks))
+    Ok(Body::from_stream(upstream.bytes_stream().map(|chunk| {
+        chunk.map_err(|error| io::Error::other(error.to_string()))
+    })))
 }
 
 fn empty(status: StatusCode) -> Response<Body> {
@@ -688,8 +873,59 @@ async fn notify_owner(state: &AppState, entry: &FileEntry, reason: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::content_disposition;
-    use axum::http::HeaderValue;
+    use super::{StreamQuery, content_disposition, link_error_status, parse_range};
+    use crate::auth::{LinkError, LinkSigner, LinkVerification};
+    use axum::http::{HeaderValue, StatusCode};
+
+    #[test]
+    fn signed_query_requires_valid_user_binding() {
+        let signer = LinkSigner::new("stream-test-secret", 60, true, false).unwrap();
+        let issued = signer.issue_at("token-1", Some(77), 1_000).unwrap();
+        let query = StreamQuery {
+            expires: Some(issued.expires_at.to_string()),
+            sig: Some(issued.signature),
+            uid: Some("77".to_owned()),
+        };
+        assert_eq!(
+            signer.verify_at(
+                "token-1",
+                query.expires.as_deref(),
+                query.sig.as_deref(),
+                query.uid.as_deref().and_then(|id| id.parse().ok()),
+                1_010,
+            ),
+            Ok(LinkVerification::Valid)
+        );
+        assert_eq!(
+            signer.verify_at(
+                "token-1",
+                query.expires.as_deref(),
+                query.sig.as_deref(),
+                Some(78),
+                1_010,
+            ),
+            Err(LinkError::InvalidSignature)
+        );
+        assert_eq!(link_error_status(LinkError::Expired), StatusCode::GONE);
+        assert_eq!(
+            link_error_status(LinkError::InvalidSignature),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[test]
+    fn range_diagnostics_preserve_single_range_semantics() {
+        assert_eq!(
+            parse_range(Some(&HeaderValue::from_static("bytes=4-9")), 10),
+            Ok(Some((4, 9)))
+        );
+        assert_eq!(
+            parse_range(Some(&HeaderValue::from_static("bytes=-3")), 10),
+            Ok(Some((7, 9)))
+        );
+        assert!(parse_range(Some(&HeaderValue::from_static("bytes=0-1,4-5")), 10).is_err());
+        assert!(parse_range(Some(&HeaderValue::from_static("bytes=10-")), 10).is_err());
+    }
 
     #[test]
     fn content_disposition_is_ascii_safe_for_unicode_names() {

@@ -4,6 +4,7 @@ mod backup;
 mod bot;
 mod config;
 mod download_bots;
+mod metrics;
 mod store;
 mod streaming;
 
@@ -18,10 +19,11 @@ use grammers_session::storages::SqliteSession;
 use std::{
     collections::HashMap,
     sync::{Arc, atomic::AtomicUsize},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use store::FileIndex;
 use tokio::sync::RwLock;
-use tracing::info;
+use tracing::{error, info};
 
 /// 管理员对话式输入状态：点击按钮后，下一条文本消息按此状态解析。
 #[derive(Clone, Debug)]
@@ -40,6 +42,7 @@ pub struct AppState {
     pub admin: AdminControl,
     pub auth: AuthControl,
     pub download_bots: DownloadBotPool,
+    pub metrics: Arc<metrics::Metrics>,
     pub stream_active: Arc<AtomicUsize>,
     pub pending: Arc<RwLock<HashMap<i64, PendingInput>>>,
 }
@@ -138,6 +141,38 @@ async fn main() -> Result<()> {
         );
     }
     let index = FileIndex::open(&config.index_path).await?;
+    let startup_now = unix_now();
+    let (entries_removed, archives_deleted) =
+        bot::cleanup_expired_archives(&index, &config, startup_now).await?;
+    info!(
+        entries_removed,
+        archives_deleted,
+        now = startup_now,
+        "启动时清理过期索引条目与频道归档"
+    );
+    let cleanup_index = index.clone();
+    let cleanup_config = config.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(10 * 60));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let now = unix_now();
+            match bot::cleanup_expired_archives(&cleanup_index, &cleanup_config, now).await {
+                Ok((entries_removed, archives_deleted)) => {
+                    let reservations_removed = cleanup_index.cleanup_expired_reservations().await;
+                    info!(
+                        entries_removed,
+                        archives_deleted,
+                        reservations_removed,
+                        now,
+                        "定期清理过期索引条目、频道归档与 token 预留"
+                    );
+                }
+                Err(error) => error!(%error, now, "定期清理过期文件索引与频道归档失败"),
+            }
+        }
+    });
     let admin = AdminControl::open(
         config.admin_settings_path.clone(),
         AdminSettings {
@@ -164,7 +199,9 @@ async fn main() -> Result<()> {
         &config.admin_ids,
     )
     .await?;
+    let metrics = Arc::new(metrics::Metrics::default());
     let state = AppState {
+        metrics,
         stream_active: Arc::new(AtomicUsize::new(0)),
         config: config.clone(),
         client: client.clone(),
@@ -190,6 +227,13 @@ async fn main() -> Result<()> {
         .with_graceful_shutdown(shutdown_signal())
         .await?;
     Ok(())
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or_default()
 }
 
 async fn shutdown_signal() {
