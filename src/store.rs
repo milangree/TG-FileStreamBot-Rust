@@ -120,7 +120,7 @@ impl FileIndex {
         let now = Instant::now();
         data.reservations
             .retain(|_, reservation| reservation.expires_at > now);
-        let token = next_available_token(&data, base, preferred_len);
+        let token = next_available_token(&data, base, preferred_len)?;
         data.next_reservation_id = data.next_reservation_id.wrapping_add(1);
         let id = data.next_reservation_id;
         data.reservations.insert(
@@ -282,7 +282,7 @@ impl FileIndex {
     /// check-and-claim operation is atomic across concurrent uploads.
     pub async fn unique_token(&self, base: &str, preferred_len: usize) -> String {
         let data = self.data.read().await;
-        next_available_token(&data, base, preferred_len)
+        next_available_token(&data, base, preferred_len).unwrap_or_else(|_| base.to_owned())
     }
 
     async fn release_reservation(&self, token: &str, id: u64) {
@@ -392,22 +392,43 @@ impl Drop for TokenReservation {
     }
 }
 
-fn next_available_token(data: &IndexData, base: &str, preferred_len: usize) -> String {
-    let preferred_len = preferred_len.min(base.len()).max(1);
-    for length in preferred_len..=base.len() {
-        let candidate = base[..length].to_owned();
+fn next_available_token(data: &IndexData, base: &str, preferred_len: usize) -> Result<String> {
+    let preferred_len = preferred_len.max(5);
+    let token_base = expand_token_base(base, preferred_len)?;
+    let start = preferred_len.min(token_base.len());
+    for length in start..=token_base.len() {
+        let candidate = token_base[..length].to_owned();
         if !data.entries.contains_key(&candidate) && !data.reservations.contains_key(&candidate) {
-            return candidate;
+            return Ok(candidate);
         }
     }
     let mut suffix = data.entries.len().saturating_add(data.reservations.len());
     loop {
-        let candidate = format!("{base}-{suffix}");
+        let candidate = format!("{token_base}-{suffix}");
         if !data.entries.contains_key(&candidate) && !data.reservations.contains_key(&candidate) {
-            return candidate;
+            return Ok(candidate);
         }
         suffix = suffix.saturating_add(1);
     }
+}
+
+fn expand_token_base(base: &str, target_len: usize) -> Result<String> {
+    if base.len() >= target_len {
+        return Ok(base.to_owned());
+    }
+    let mut expanded = String::new();
+    expanded
+        .try_reserve(target_len.saturating_sub(base.len()))
+        .map_err(|error| anyhow::anyhow!("链接令牌长度过大，无法分配内存：{error}"))?;
+    expanded.push_str(base);
+    let mut counter = 0u64;
+    while expanded.len() < target_len {
+        let seed = format!("{base}:{counter}");
+        expanded.push_str(&format!("{:x}", md5::compute(seed.as_bytes())));
+        counter = counter.wrapping_add(1);
+    }
+    expanded.truncate(target_len);
+    Ok(expanded)
 }
 
 fn remove_reverse_index(by_unique_id: &mut HashMap<String, HashSet<String>>, entry: &FileEntry) {
@@ -518,6 +539,27 @@ mod tests {
         assert_eq!(replacement.token(), released);
         replacement.release().await;
         second.release().await;
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn reservations_support_minimum_and_arbitrary_lengths() {
+        let path = temp_path();
+        let index = FileIndex::open(&path).await.unwrap();
+
+        let minimum = index
+            .reserve_token("abcdef", 1, Duration::from_secs(30))
+            .await
+            .unwrap();
+        assert_eq!(minimum.token().len(), 5);
+        minimum.release().await;
+
+        let long = index
+            .reserve_token("abcdef", 64, Duration::from_secs(30))
+            .await
+            .unwrap();
+        assert_eq!(long.token().len(), 64);
+        long.release().await;
         let _ = std::fs::remove_file(path);
     }
 

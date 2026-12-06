@@ -99,7 +99,7 @@ pub struct AdminSettings {
     pub stream_max_retries: usize,
     /// Grammers MTProto 下载分片大小，必须为 4 KiB 的整数倍且不超过 512 KiB。
     pub stream_chunk_size_bytes: usize,
-    /// 新归档文件令牌的初始长度；冲突时令牌分配器会延长。
+    /// 新归档文件令牌的初始长度（最低 5，无上限）；冲突时令牌分配器会延长。
     pub hash_length: usize,
     /// HMAC link lifetime in seconds. Zero disables signed-link expiry only when signing is absent.
     pub signing_ttl_sec: u64,
@@ -143,6 +143,16 @@ fn parse_bool(raw: &str) -> Result<bool> {
         "false" | "0" | "no" | "off" | "关闭" => Ok(false),
         _ => bail!("布尔值请输入 on/off 或 true/false"),
     }
+}
+
+fn parse_hash_length(raw: &str) -> Result<usize> {
+    let value = raw
+        .parse::<usize>()
+        .map_err(|_| anyhow::anyhow!("链接令牌长度必须是整数"))?;
+    if value < 5 {
+        bail!("链接令牌长度必须至少为 5");
+    }
+    Ok(value)
 }
 
 impl AdminSettings {
@@ -290,11 +300,20 @@ impl AdminControl {
         let source = "admin_settings_file";
         let original_chunk_size = settings.stream_chunk_size_bytes;
         settings.stream_chunk_size_bytes = normalize_chunk_size(original_chunk_size);
+        let original_hash_length = settings.hash_length;
+        settings.hash_length = settings.hash_length.max(5);
         if original_chunk_size != settings.stream_chunk_size_bytes {
             tracing::warn!(
                 configured_bytes = original_chunk_size,
                 effective_bytes = settings.stream_chunk_size_bytes,
                 "配置文件中的分片大小已规范化到 Grammers 支持范围"
+            );
+        }
+        if original_hash_length != settings.hash_length {
+            tracing::warn!(
+                configured_length = original_hash_length,
+                effective_length = settings.hash_length,
+                "配置文件中的链接令牌长度已提升到最低值"
             );
         }
         let control = Self {
@@ -312,7 +331,9 @@ impl AdminControl {
                     .await
                     .with_context(|| format!("限制管理员设置文件权限失败：{}", path.display()))?;
             }
-        } else if original_chunk_size != settings.stream_chunk_size_bytes {
+        } else if original_chunk_size != settings.stream_chunk_size_bytes
+            || original_hash_length != settings.hash_length
+        {
             control.persist(&settings).await?;
         }
         Ok(control)
@@ -342,7 +363,7 @@ impl AdminControl {
                 }
                 next.stream_chunk_size_bytes = bytes;
             }
-            "hash_length" => next.hash_length = parse_bounded(value, 1, 32, "链接令牌长度")?,
+            "hash_length" => next.hash_length = parse_hash_length(value)?,
             "signing_ttl" => next.signing_ttl_sec = parse_u64(value, "签名链接有效期")?,
             "bind_user" => next.signing_bind_user = parse_bool(value)?,
             "legacy_links" => next.allow_legacy_links = parse_bool(value)?,
@@ -694,18 +715,21 @@ mod tests {
         );
         assert!(
             control
-                .update_runtime_value("hash_length", "0")
+                .update_runtime_value("hash_length", "4")
                 .await
                 .is_err()
         );
-        assert!(
-            control
-                .update_runtime_value("hash_length", "33")
-                .await
-                .is_err()
-        );
+        control
+            .update_runtime_value("hash_length", "33")
+            .await
+            .unwrap();
+        let maximum = usize::MAX.to_string();
+        control
+            .update_runtime_value("hash_length", &maximum)
+            .await
+            .unwrap();
         assert_eq!(control.snapshot().await.stream_concurrency, 4);
-        assert_eq!(control.snapshot().await.hash_length, 6);
+        assert_eq!(control.snapshot().await.hash_length, usize::MAX);
         let _ = std::fs::remove_file(path);
     }
 

@@ -1050,13 +1050,13 @@ async fn start_panel(state: &AppState, role: Role) -> (String, serde_json::Value
     };
     let feature_line = match role {
         Role::Admin | Role::Authorized => {
-            "发送文件、照片、音频或视频，即可生成在线播放与下载链接。"
+            "发送文件即可生成链接；视频格式提供在线播放与下载按钮，其他格式仅提供下载按钮。"
         }
         Role::Regular => {
             if state.auth.whitelist_mode().await {
                 "当前为白名单模式，你的账号尚未获得授权。发送 /info 查看状态。"
             } else {
-                "发送文件、照片、音频或视频，即可生成在线播放与下载链接。"
+                "发送文件即可生成链接；视频格式提供在线播放与下载按钮，其他格式仅提供下载按钮。"
             }
         }
     };
@@ -1079,7 +1079,7 @@ async fn start_panel(state: &AppState, role: Role) -> (String, serde_json::Value
     (text, serde_json::json!({"inline_keyboard": rows}))
 }
 
-const HELP_TEXT: &str = "<b>帮助说明</b>\n\n发送文件、照片、音频或视频，机器人会生成在线播放与下载链接。\n\n命令入口：\n/start 主菜单\n/help 本说明\n/info 个人信息\n/admin 管理面板（仅管理员）\n\n其余配置操作均通过按钮完成。";
+const HELP_TEXT: &str = "<b>帮助说明</b>\n\n发送文件后，视频格式会返回在线播放和下载按钮，压缩包、文档及其他格式仅返回下载按钮。\n\n命令入口：\n/start 主菜单\n/help 本说明\n/info 个人信息\n/admin 管理面板（仅管理员）\n\n其余配置操作均通过按钮完成。";
 
 async fn send_start_panel(
     http: &HttpClient,
@@ -1153,7 +1153,7 @@ async fn send_admin_menu(http: &HttpClient, state: &AppState, chat_id: i64) -> R
 async fn runtime_panel(state: &AppState) -> (String, serde_json::Value) {
     let s = state.admin.snapshot().await;
     let text = format!(
-        "<b>运行策略</b>\n\n最大流并发：<code>{}</code>\n超时：<code>{}</code> 秒\n重试：<code>{}</code>\n分片：<code>{}</code> KiB\n链接令牌长度：<code>{}</code>\n\n点击项目并发送新值。",
+        "<b>运行策略</b>\n\n最大流并发：<code>{}</code>\n超时：<code>{}</code> 秒\n重试：<code>{}</code>\n分片：<code>{}</code> KiB\n链接令牌长度：<code>{}</code>（最低 5，无上限）\n\n点击项目并发送新值。",
         s.stream_concurrency,
         s.stream_timeout_sec,
         s.stream_max_retries,
@@ -1645,6 +1645,7 @@ async fn process_message(
             .first_or_octet_stream()
             .to_string()
     });
+    let inline_playback = supports_inline_playback(&file_name, &mime_type);
 
     // 查重：同一文件（按 Telegram 文件唯一 ID）已存在时直接返回首次生成的链接，
     // 不再转发到归档频道，避免重复占用频道空间。
@@ -1659,25 +1660,23 @@ async fn process_message(
             &existing.token,
             owner_id,
         );
-        let stream = public_link(
-            &state.config,
-            &settings,
-            "stream",
-            &existing.token,
-            owner_id,
-        );
+        let stream =
+            supports_inline_playback(&existing.file_name, &existing.mime_type).then(|| {
+                public_link(
+                    &state.config,
+                    &settings,
+                    "stream",
+                    &existing.token,
+                    owner_id,
+                )
+            });
         let reply = format!(
             "文件名：<code>{}</code>\n文件大小：<code>{}</code>\n\n下载地址：<code>{}</code>",
             escape_html(&existing.file_name),
             human_size(existing.file_size),
             escape_html(&download)
         );
-        let keyboard = serde_json::json!({
-            "inline_keyboard": [[
-                {"text": "在线播放", "url": stream},
-                {"text": "下载", "url": download}
-            ]]
-        });
+        let keyboard = file_keyboard(&download, stream.as_deref());
         send_html_with_keyboard(http, &state.config, message.chat.id, &reply, keyboard).await?;
         info!(
             message_id = message.message_id,
@@ -1710,11 +1709,7 @@ async fn process_message(
     let token_full = make_hash(&file_name, file_size, &mime_type, &file.file_unique_id);
     let reservation = state
         .index
-        .reserve_token(
-            &token_full,
-            settings.hash_length.min(token_full.len()),
-            Duration::from_secs(120),
-        )
+        .reserve_token(&token_full, settings.hash_length, Duration::from_secs(120))
         .await?;
     let token = reservation.token().to_owned();
     let archived = match bot_api_call::<SentMessage>(
@@ -1754,7 +1749,8 @@ async fn process_message(
     upload_permit.commit();
     // 下载链接只使用随机 hash，文件名由服务端 Content-Disposition 自动识别
     let download = public_link(&state.config, &settings, "download", &token, owner_id);
-    let stream = public_link(&state.config, &settings, "stream", &token, owner_id);
+    let stream =
+        inline_playback.then(|| public_link(&state.config, &settings, "stream", &token, owner_id));
     let mut reply = format!(
         "文件名：<code>{}</code>\n文件大小：<code>{}</code>\n\n下载地址：<code>{}</code>",
         escape_html(&file_name),
@@ -1764,15 +1760,55 @@ async fn process_message(
     if state.config.public_url_is_loopback() {
         reply.push_str("\n\nPUBLIC_URL 仍是本机地址，手机等外部设备无法访问；请在 fsb.env 中改为公网地址并重启。");
     }
-    let keyboard = serde_json::json!({
-        "inline_keyboard": [[
-            {"text": "在线播放", "url": stream},
-            {"text": "下载", "url": download}
-        ]]
-    });
+    let keyboard = file_keyboard(&download, stream.as_deref());
     send_html_with_keyboard(http, &state.config, message.chat.id, &reply, keyboard).await?;
     info!(message_id = message.message_id, archived_id = archived.message_id, %token, %file_name, file_size, "Telegram 文件已归档");
     Ok(())
+}
+
+fn supports_inline_playback(file_name: &str, mime_type: &str) -> bool {
+    const ARCHIVE_EXTENSIONS: &[&str] = &[
+        "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "iso", "cab", "tgz", "zst", "lz", "lz4",
+        "apk", "deb", "rpm", "jar", "war", "dmg",
+    ];
+    const VIDEO_EXTENSIONS: &[&str] = &[
+        "mp4", "m4v", "mov", "webm", "mkv", "avi", "wmv", "flv", "ts", "mpeg", "mpg", "3gp", "ogv",
+    ];
+
+    let extension = file_name
+        .rsplit('.')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let mime = mime_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let archive_mime = mime.contains("zip")
+        || mime.contains("rar")
+        || mime.contains("7z")
+        || mime.contains("tar")
+        || mime.contains("gzip")
+        || mime.contains("bzip")
+        || mime.contains("compressed")
+        || mime.contains("x-xz")
+        || mime.contains("java-archive");
+
+    !archive_mime
+        && !ARCHIVE_EXTENSIONS.iter().any(|item| *item == extension)
+        && (mime.starts_with("video/") || VIDEO_EXTENSIONS.iter().any(|item| *item == extension))
+}
+
+fn file_keyboard(download_url: &str, stream_url: Option<&str>) -> serde_json::Value {
+    let mut buttons = Vec::with_capacity(if stream_url.is_some() { 2 } else { 1 });
+    if let Some(stream_url) = stream_url {
+        buttons.push(serde_json::json!({"text": "在线播放", "url": stream_url}));
+    }
+    buttons.push(serde_json::json!({"text": "下载", "url": download_url}));
+    serde_json::json!({"inline_keyboard": [buttons]})
 }
 
 /// 判定消息所属的文件类型键，用于按类型开关接收。
@@ -2010,7 +2046,9 @@ fn human_size(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{human_size, parse_duration, strip_action_prefix};
+    use super::{
+        file_keyboard, human_size, parse_duration, strip_action_prefix, supports_inline_playback,
+    };
 
     #[test]
     fn formats_human_sizes() {
@@ -2018,6 +2056,45 @@ mod tests {
         assert_eq!(human_size(1023), "1023 B");
         assert_eq!(human_size(1024), "1.00 KB");
         assert_eq!(human_size(1712778239), "1.60 GB");
+    }
+
+    #[test]
+    fn selects_inline_playback_by_media_format() {
+        assert!(supports_inline_playback(
+            "movie.mp4",
+            "application/octet-stream"
+        ));
+        assert!(supports_inline_playback("MOVIE.MKV", "video/x-matroska"));
+        assert!(supports_inline_playback(
+            "clip.bin",
+            "video/mp4; charset=binary"
+        ));
+        assert!(!supports_inline_playback("song.mp3", "audio/mpeg"));
+        assert!(!supports_inline_playback("photo.jpg", "image/jpeg"));
+        assert!(!supports_inline_playback(
+            "backup.tar.gz",
+            "application/gzip"
+        ));
+        assert!(!supports_inline_playback("archive.zip", "application/zip"));
+        assert!(!supports_inline_playback("report.pdf", "application/pdf"));
+        assert!(!supports_inline_playback(
+            "unknown.bin",
+            "application/octet-stream"
+        ));
+    }
+
+    #[test]
+    fn builds_smart_file_keyboard() {
+        let media = file_keyboard(
+            "https://example.test/download",
+            Some("https://example.test/stream"),
+        );
+        assert_eq!(media["inline_keyboard"][0].as_array().unwrap().len(), 2);
+        assert_eq!(media["inline_keyboard"][0][0]["text"], "在线播放");
+
+        let archive = file_keyboard("https://example.test/download", None);
+        assert_eq!(archive["inline_keyboard"][0].as_array().unwrap().len(), 1);
+        assert_eq!(archive["inline_keyboard"][0][0]["text"], "下载");
     }
 
     #[test]

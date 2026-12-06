@@ -65,12 +65,7 @@ impl Config {
         let public_url = value("PUBLIC_URL", &format!("http://localhost:{port}"))
             .trim_end_matches('/')
             .to_owned();
-        let hash_length: usize = value("HASH_LENGTH", "6")
-            .parse()
-            .context("HASH_LENGTH 必须是整数")?;
-        if !(1..=32).contains(&hash_length) {
-            bail!("HASH_LENGTH 必须介于 1 和 32 之间");
-        }
+        let hash_length = parse_hash_length(&value("HASH_LENGTH", "6"))?;
         let signing_secret = match value("LINK_SIGNING_SECRET", "").trim() {
             "" => None,
             secret => Some(secret.to_owned()),
@@ -230,6 +225,17 @@ fn parse_bool(name: &str, value: &str) -> Result<bool> {
     }
 }
 
+fn parse_hash_length(value: &str) -> Result<usize> {
+    let hash_length = value
+        .trim()
+        .parse::<usize>()
+        .context("HASH_LENGTH 必须是整数")?;
+    if hash_length < 5 {
+        bail!("HASH_LENGTH 必须至少为 5");
+    }
+    Ok(hash_length)
+}
+
 fn parse_limit(name: &str, value: String) -> Result<usize> {
     value
         .trim()
@@ -246,7 +252,7 @@ fn parse_limit_u64(name: &str, value: String) -> Result<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_bool, parse_limit, parse_limit_u64, value_alias};
+    use super::{parse_bool, parse_hash_length, parse_limit, parse_limit_u64, value_alias};
 
     #[test]
     fn parses_boolean_forms_and_rejects_unknown_values() {
@@ -257,6 +263,17 @@ mod tests {
             assert!(!parse_bool("FLAG", value).unwrap());
         }
         assert!(parse_bool("FLAG", "maybe").is_err());
+    }
+
+    #[test]
+    fn parses_hash_length_with_minimum_and_without_maximum() {
+        assert_eq!(parse_hash_length("5").unwrap(), 5);
+        assert_eq!(
+            parse_hash_length(&usize::MAX.to_string()).unwrap(),
+            usize::MAX
+        );
+        assert!(parse_hash_length("4").is_err());
+        assert!(parse_hash_length("not-a-number").is_err());
     }
 
     #[test]

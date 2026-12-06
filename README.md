@@ -65,7 +65,7 @@ HTTP 服务监听 `HOST:PORT`。机器人回复中使用 `PUBLIC_URL` 作为公�
 | `HOST` | 否 | `0.0.0.0` | HTTP 监听地址 |
 | `PORT` | 否 | `8080` | HTTP 监听端口 |
 | `PUBLIC_URL` | 否 | `http://localhost:8080` | 生成链接使用的公网基础地址 |
-| `HASH_LENGTH` | 否 | `6` | 链接令牌初始长度（1–32）；首次初始化后可在管理员面板实时调整，新设置仅用于之后收到的文件 |
+| `HASH_LENGTH` | 否 | `6` | 链接令牌初始长度（最低 5，无上限）；首次初始化后可在管理员面板实时调整，新设置仅用于之后收到的文件 |
 | `SESSION_FILE` | 否 | `data/bot.session` | Grammers SQLite 会话文件 |
 | `INDEX_FILE` | 否 | `data/files.json` | 持久化链接索引文件 |
 | `ADMIN_IDS` | 否 | 空 | 管理员 Telegram 用户 ID，多个以逗号分隔；留空时禁用 `/admin` 管理面板 |
@@ -104,7 +104,7 @@ docker compose up -d
 
 ## 交互与命令
 
-机器人仅保留四个文本命令入口，其余操作全部通过按钮完成，并支持多层级嵌套配置：
+机器人仅保留四个文本命令入口，其余操作全部通过按钮完成，并支持多层级嵌套配置。发送文件后，机器人会按媒体格式生成操作按钮：视频提供在线播放与下载，压缩包、文档及其他无法在线预览的格式仅提供下载：
 
 | 命令 | 作用 |
 |---|---|
@@ -139,7 +139,7 @@ sudo ./install.sh
 
 ## 从 Go 版本迁移
 
-本版本会创建新的 SQLite MTProto 会话和 JSON 链接索引。可参考原 Go 版 `fsb.env`，将 `API_ID`、`API_HASH`、`BOT_TOKEN`、`LOG_CHANNEL`、`PORT`、`HASH_LENGTH` 和 `ALLOWED_USERS` 等值填入新的 `fsb.env`。请分别保留旧版 Go 会话和日志。旧链接需要对应的旧令牌与消息映射；新收到的文件会自动写入索引。新令牌根据文件名、十进制大小、MIME 类型和 Telegram 文件身份生成，默认显示前六位；发生冲突时会延长令牌。
+本版本会创建新的 SQLite MTProto 会话和 JSON 链接索引。可参考原 Go 版 `fsb.env`，将 `API_ID`、`API_HASH`、`BOT_TOKEN`、`LOG_CHANNEL`、`PORT`、`HASH_LENGTH` 和 `ALLOWED_USERS` 等值填入新的 `fsb.env`。请分别保留旧版 Go 会话和日志。旧链接需要对应的旧令牌与消息映射；新收到的文件会自动写入索引。新令牌根据文件名、十进制大小、MIME 类型和 Telegram 文件身份生成，默认显示前六位；长度可设置为至少 5 的任意值且不设上限，发生冲突时会继续延长令牌。
 
 ## 许可证
 
