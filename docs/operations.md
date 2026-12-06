@@ -26,7 +26,7 @@ sudo tar -czf tgfsb-data-$(date +%F).tar.gz -C /opt/tg-filestreambot data fsb.en
 | 源码 systemd | `git pull && cargo build --locked --release`，替换可执行文件后重启 |
 | install.sh | 菜单第 8 项 |
 
-管理面板的运行策略会立即生效。动态添加的分流 Bot token 保存在 `ADMIN_SETTINGS_FILE`；备份该文件时按凭据保护，面板状态和日志会隐藏令牌。目标群组/频道的接入流程需要具备管理权限的用户实际邀请分流 Bot 加入；主 Bot 需有权限创建邀请链接并提升成员。
+管理面板的运行策略会立即生效，包括链接令牌初始长度；令牌长度只影响之后新归档的文件，已有链接保持不变。动态添加的分流 Bot token 保存在 `ADMIN_SETTINGS_FILE`；备份该文件时按凭据保护，面板状态和日志会隐藏令牌。目标群组/频道的接入流程需要具备管理权限的用户实际邀请分流 Bot 加入；主 Bot 需有权限创建邀请链接并提升成员。监听地址、公开 URL、Bot 身份与令牌、归档频道、数据路径、管理员 ID 和签名密钥属于部署配置，修改后需要重启。
 
 ## 恢复
 

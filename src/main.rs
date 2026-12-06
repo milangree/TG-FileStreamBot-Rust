@@ -173,6 +173,7 @@ async fn main() -> Result<()> {
         stream_timeout_sec: config.stream_timeout.as_secs(),
         stream_max_retries: config.stream_max_retries,
         stream_chunk_size_bytes: config.stream_chunk_size_bytes,
+        hash_length: config.hash_length,
         signing_ttl_sec: config.signing_ttl_sec,
         signing_bind_user: config.signing_bind_user,
         allow_legacy_links: config.allow_legacy_links,

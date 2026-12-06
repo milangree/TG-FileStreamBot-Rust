@@ -1153,15 +1153,17 @@ async fn send_admin_menu(http: &HttpClient, state: &AppState, chat_id: i64) -> R
 async fn runtime_panel(state: &AppState) -> (String, serde_json::Value) {
     let s = state.admin.snapshot().await;
     let text = format!(
-        "<b>运行策略</b>\\n\\n最大流并发：<code>{}</code>\\n超时：<code>{}</code> 秒\\n重试：<code>{}</code>\\n分片：<code>{}</code> KiB\\n\\n点击项目并发送新值。",
+        "<b>运行策略</b>\n\n最大流并发：<code>{}</code>\n超时：<code>{}</code> 秒\n重试：<code>{}</code>\n分片：<code>{}</code> KiB\n链接令牌长度：<code>{}</code>\n\n点击项目并发送新值。",
         s.stream_concurrency,
         s.stream_timeout_sec,
         s.stream_max_retries,
-        s.stream_chunk_size_bytes / 1024
+        s.stream_chunk_size_bytes / 1024,
+        s.hash_length
     );
     let markup = serde_json::json!({"inline_keyboard": [
         [nav_button("设置流并发", "admin:runtime:concurrency"), nav_button("设置超时", "admin:runtime:timeout")],
         [nav_button("设置重试", "admin:runtime:retries"), nav_button("设置分片 KiB", "admin:runtime:chunk_kib")],
+        [nav_button("设置链接令牌长度", "admin:runtime:hash_length")],
         [nav_button("返回", "admin:menu:admin"), nav_button("关闭", "admin:close")],
     ]});
     (text, markup)
@@ -1175,7 +1177,7 @@ async fn security_panel(state: &AppState) -> (String, serde_json::Value) {
         "未启用；密钥需通过部署环境配置"
     };
     let text = format!(
-        "<b>链接与配额</b>\\n\\n签名：{}\\nTTL：{} 秒\\n用户绑定：{}\\n旧链接：{}\\n用户流并发：{}\\n用户上传并发：{}\\n每日上传次数：{}\\n每日上传字节：{}\\n文件保留秒数：{}\\n\\n0 表示不限额/永久保留。密钥不在聊天中显示或修改。",
+        "<b>链接与配额</b>\n\n签名：{}\nTTL：{} 秒\n用户绑定：{}\n旧链接：{}\n用户流并发：{}\n用户上传并发：{}\n每日上传次数：{}\n每日上传字节：{}\n文件保留秒数：{}\n\n0 表示不限额/永久保留。密钥不在聊天中显示或修改。",
         signer,
         s.signing_ttl_sec,
         on_off(s.signing_bind_user),
@@ -1237,7 +1239,7 @@ async fn download_bots_panel(state: &AppState) -> (String, serde_json::Value) {
         nav_button("关闭", "admin:close")
     ]));
     (
-        lines.join("\\n\\n"),
+        lines.join("\n\n"),
         serde_json::json!({"inline_keyboard": rows}),
     )
 }
@@ -1710,7 +1712,7 @@ async fn process_message(
         .index
         .reserve_token(
             &token_full,
-            state.config.hash_length.min(token_full.len()),
+            settings.hash_length.min(token_full.len()),
             Duration::from_secs(120),
         )
         .await?;

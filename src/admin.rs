@@ -99,6 +99,8 @@ pub struct AdminSettings {
     pub stream_max_retries: usize,
     /// Grammers MTProto 下载分片大小，必须为 4 KiB 的整数倍且不超过 512 KiB。
     pub stream_chunk_size_bytes: usize,
+    /// 新归档文件令牌的初始长度；冲突时令牌分配器会延长。
+    pub hash_length: usize,
     /// HMAC link lifetime in seconds. Zero disables signed-link expiry only when signing is absent.
     pub signing_ttl_sec: u64,
     pub signing_bind_user: bool,
@@ -161,6 +163,7 @@ impl Default for AdminSettings {
             stream_timeout_sec: 30,
             stream_max_retries: 3,
             stream_chunk_size_bytes: 512 * 1024,
+            hash_length: 6,
             signing_ttl_sec: 86_400,
             signing_bind_user: false,
             allow_legacy_links: true,
@@ -206,6 +209,7 @@ pub async fn auto_tuned_settings() -> AdminSettings {
         stream_timeout_sec: 30,
         stream_max_retries: 3,
         stream_chunk_size_bytes: 512 * 1024,
+        hash_length: 6,
         signing_ttl_sec: 86_400,
         signing_bind_user: false,
         allow_legacy_links: true,
@@ -246,6 +250,7 @@ impl AdminControl {
                     "daily_upload_count_limit",
                     "daily_upload_bytes_limit",
                     "file_expiry_sec",
+                    "hash_length",
                     "download_bots",
                     "disabled_download_bot_ids",
                 ] {
@@ -337,6 +342,7 @@ impl AdminControl {
                 }
                 next.stream_chunk_size_bytes = bytes;
             }
+            "hash_length" => next.hash_length = parse_bounded(value, 1, 32, "链接令牌长度")?,
             "signing_ttl" => next.signing_ttl_sec = parse_u64(value, "签名链接有效期")?,
             "bind_user" => next.signing_bind_user = parse_bool(value)?,
             "legacy_links" => next.allow_legacy_links = parse_bool(value)?,
@@ -480,6 +486,7 @@ impl AdminControl {
                 tuned.daily_upload_count_limit = next.daily_upload_count_limit;
                 tuned.daily_upload_bytes_limit = next.daily_upload_bytes_limit;
                 tuned.file_expiry_sec = next.file_expiry_sec;
+                tuned.hash_length = next.hash_length;
                 tuned.download_bots = next.download_bots.clone();
                 tuned.disabled_download_bot_ids = next.disabled_download_bot_ids.clone();
                 tuned.file_types = next.file_types.clone();
@@ -590,12 +597,14 @@ mod tests {
         let defaults = AdminSettings {
             signing_ttl_sec: 777,
             per_user_stream_limit: 12,
+            hash_length: 11,
             ..AdminSettings::default()
         };
         let control = AdminControl::open(path.clone(), defaults).await.unwrap();
         assert_eq!(control.snapshot().await.stream_chunk_size_bytes, 512 * 1024);
         assert_eq!(control.snapshot().await.signing_ttl_sec, 777);
         assert_eq!(control.snapshot().await.per_user_stream_limit, 12);
+        assert_eq!(control.snapshot().await.hash_length, 11);
         let _ = std::fs::remove_file(path);
     }
 
@@ -607,6 +616,10 @@ mod tests {
             .unwrap();
         control
             .update_runtime_value("signing_ttl", "3600")
+            .await
+            .unwrap();
+        control
+            .update_runtime_value("hash_length", "9")
             .await
             .unwrap();
         #[cfg(unix)]
@@ -641,6 +654,7 @@ mod tests {
         control.remove_download_bot(123456).await.unwrap();
         let snapshot = control.snapshot().await;
         assert_eq!(snapshot.signing_ttl_sec, 3600);
+        assert_eq!(snapshot.hash_length, 9);
         assert!(snapshot.signing_bind_user);
         assert_eq!(snapshot.daily_upload_count_limit, 25);
         assert_eq!(snapshot.file_expiry_sec, 7200);
@@ -678,7 +692,20 @@ mod tests {
                 .await
                 .is_err()
         );
+        assert!(
+            control
+                .update_runtime_value("hash_length", "0")
+                .await
+                .is_err()
+        );
+        assert!(
+            control
+                .update_runtime_value("hash_length", "33")
+                .await
+                .is_err()
+        );
         assert_eq!(control.snapshot().await.stream_concurrency, 4);
+        assert_eq!(control.snapshot().await.hash_length, 6);
         let _ = std::fs::remove_file(path);
     }
 
