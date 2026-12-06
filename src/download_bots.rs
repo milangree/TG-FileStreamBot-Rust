@@ -2,7 +2,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -16,6 +16,12 @@ use grammers_session::{
 };
 use tokio::sync::{Mutex, RwLock, watch};
 use tracing::{info, warn};
+
+const HEALTHY: u8 = 0;
+const DEGRADED: u8 = 1;
+const COOLING_DOWN: u8 = 2;
+const WAITING_FOR_CHANNEL: u8 = 3;
+const HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(8);
 
 use crate::store::FileEntry;
 
@@ -41,6 +47,37 @@ pub struct DownloadWorker {
     active: AtomicUsize,
     bot_id: i64,
     shutdown: watch::Sender<bool>,
+    health: AtomicU8,
+    consecutive_failures: AtomicUsize,
+    last_checked_at: AtomicU64,
+    cooldown_until: AtomicU64,
+    updates_alive: AtomicBool,
+}
+
+#[derive(Clone, Debug)]
+pub struct WorkerHealthSnapshot {
+    pub bot_id: i64,
+    pub worker_index: usize,
+    pub label: String,
+    pub status: &'static str,
+    pub active: usize,
+    pub consecutive_failures: usize,
+    pub last_checked_at: u64,
+}
+
+#[derive(Default)]
+pub struct HealthCheckSummary {
+    pub outcomes: Vec<bool>,
+}
+
+impl HealthCheckSummary {
+    pub fn healthy(&self) -> usize {
+        self.outcomes.iter().filter(|healthy| **healthy).count()
+    }
+
+    pub fn failed(&self) -> usize {
+        self.outcomes.len().saturating_sub(self.healthy())
+    }
 }
 
 pub struct DownloadLease {
@@ -83,6 +120,15 @@ impl DownloadBotPool {
             active: AtomicUsize::new(0),
             bot_id: 0,
             shutdown: shutdown_tx,
+            health: AtomicU8::new(if main_channel_peer.is_some() {
+                HEALTHY
+            } else {
+                WAITING_FOR_CHANNEL
+            }),
+            consecutive_failures: AtomicUsize::new(0),
+            last_checked_at: AtomicU64::new(unix_now_u64()),
+            cooldown_until: AtomicU64::new(0),
+            updates_alive: AtomicBool::new(true),
         });
         spawn_peer_cache(
             main.clone(),
@@ -199,7 +245,66 @@ impl DownloadBotPool {
         ready
     }
 
+    pub async fn check_health(&self) -> HealthCheckSummary {
+        let workers = self.workers.read().await.clone();
+        let mut outcomes = Vec::with_capacity(workers.len());
+        for worker in workers {
+            let healthy =
+                match tokio::time::timeout(HEALTH_CHECK_TIMEOUT, worker.client.get_me()).await {
+                    Ok(Ok(_)) => {
+                        worker
+                            .last_checked_at
+                            .store(unix_now_u64(), Ordering::Release);
+                        let now = unix_now_u64();
+                        let channel_ready =
+                            worker.index == 0 || worker.channel_peer.read().await.is_some();
+                        let (health, available) = worker_health_state(
+                            worker.updates_alive.load(Ordering::Acquire),
+                            channel_ready,
+                            worker.cooldown_until.load(Ordering::Acquire),
+                            now,
+                        );
+                        worker.health.store(health, Ordering::Release);
+                        worker.available.store(available, Ordering::Release);
+                        if available {
+                            worker.consecutive_failures.store(0, Ordering::Release);
+                        }
+                        available
+                    }
+                    Ok(Err(error)) => {
+                        worker.mark_failed();
+                        warn!(worker = worker.index, %error, "分流 Bot 健康检查失败");
+                        false
+                    }
+                    Err(_) => {
+                        worker.mark_failed();
+                        warn!(worker = worker.index, "分流 Bot 健康检查超时");
+                        false
+                    }
+                };
+            outcomes.push(healthy);
+        }
+        HealthCheckSummary { outcomes }
+    }
+
+    pub async fn health_snapshot(&self) -> Vec<WorkerHealthSnapshot> {
+        self.workers
+            .read()
+            .await
+            .iter()
+            .map(|worker| worker.health_snapshot())
+            .collect()
+    }
+
     pub async fn acquire(&self, entry: &FileEntry) -> Option<DownloadLease> {
+        self.acquire_excluding(entry, &[]).await
+    }
+
+    pub async fn acquire_excluding(
+        &self,
+        entry: &FileEntry,
+        excluded_bot_ids: &[i64],
+    ) -> Option<DownloadLease> {
         let workers = self.workers.read().await;
         let len = workers.len();
         if len == 0 {
@@ -209,7 +314,7 @@ impl DownloadBotPool {
         let mut selected: Option<Arc<DownloadWorker>> = None;
         for step in 0..len {
             let worker = &workers[(start + step) % len];
-            if !worker.can_serve(entry).await {
+            if excluded_bot_ids.contains(&worker.bot_id) || !worker.can_serve(entry).await {
                 continue;
             }
             if selected.as_ref().is_none_or(|current| {
@@ -225,6 +330,37 @@ impl DownloadBotPool {
 }
 
 impl DownloadWorker {
+    fn mark_failed(&self) {
+        let failures = self.consecutive_failures.fetch_add(1, Ordering::AcqRel) + 1;
+        let cooldown = failure_cooldown_secs(failures);
+        self.cooldown_until
+            .store(unix_now_u64().saturating_add(cooldown), Ordering::Release);
+        self.last_checked_at
+            .store(unix_now_u64(), Ordering::Release);
+        self.health.store(COOLING_DOWN, Ordering::Release);
+        self.available.store(false, Ordering::Release);
+    }
+
+    fn health_snapshot(&self) -> WorkerHealthSnapshot {
+        let health = self.health.load(Ordering::Acquire);
+        let status = match health {
+            HEALTHY => "运行正常",
+            DEGRADED => "连接异常",
+            COOLING_DOWN => "冷却中",
+            WAITING_FOR_CHANNEL => "等待频道权限",
+            _ => "状态未知",
+        };
+        WorkerHealthSnapshot {
+            bot_id: self.bot_id,
+            worker_index: self.index,
+            label: self.label.clone(),
+            status,
+            active: self.active.load(Ordering::Acquire),
+            consecutive_failures: self.consecutive_failures.load(Ordering::Acquire),
+            last_checked_at: self.last_checked_at.load(Ordering::Acquire),
+        }
+    }
+
     async fn can_serve(&self, entry: &FileEntry) -> bool {
         if !self.available.load(Ordering::Acquire) {
             return false;
@@ -243,6 +379,14 @@ impl DownloadWorker {
 impl DownloadLease {
     pub fn client(&self) -> &Client {
         &self.worker.client
+    }
+
+    pub fn bot_id(&self) -> i64 {
+        self.worker.bot_id
+    }
+
+    pub fn mark_failed(&self) {
+        self.worker.mark_failed();
     }
 
     pub fn index(&self) -> usize {
@@ -353,6 +497,15 @@ async fn connect_worker(
         active: AtomicUsize::new(0),
         bot_id: actual_bot_id,
         shutdown: shutdown_tx,
+        health: AtomicU8::new(if channel_peer.is_some() {
+            HEALTHY
+        } else {
+            WAITING_FOR_CHANNEL
+        }),
+        consecutive_failures: AtomicUsize::new(0),
+        last_checked_at: AtomicU64::new(unix_now_u64()),
+        cooldown_until: AtomicU64::new(0),
+        updates_alive: AtomicBool::new(true),
     });
     let update_stream = client
         .stream_updates(updates, UpdatesConfiguration { catch_up: true })
@@ -370,6 +523,35 @@ async fn connect_worker(
         "子 Bot 媒体工作器已连接，等待归档频道上下文"
     );
     Ok(worker)
+}
+
+pub(crate) fn worker_health_state(
+    updates_alive: bool,
+    channel_ready: bool,
+    cooldown_until: u64,
+    now: u64,
+) -> (u8, bool) {
+    if !updates_alive {
+        (DEGRADED, false)
+    } else if !channel_ready {
+        (WAITING_FOR_CHANNEL, false)
+    } else if cooldown_until > now {
+        (COOLING_DOWN, false)
+    } else {
+        (HEALTHY, true)
+    }
+}
+
+pub(crate) fn failure_cooldown_secs(consecutive_failures: usize) -> u64 {
+    let exponent = consecutive_failures.saturating_sub(1).min(5) as u32;
+    15u64.saturating_mul(1u64 << exponent).min(300)
+}
+
+fn unix_now_u64() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or_default()
 }
 
 pub(crate) fn token_bot_id(token: &str) -> Result<i64> {
@@ -498,9 +680,8 @@ fn spawn_peer_cache(
             let update = match result {
                 Ok(update) => update,
                 Err(InvocationError::Dropped(reason)) => {
-                    if worker.index != 0 {
-                        worker.available.store(false, Ordering::Release);
-                    }
+                    worker.updates_alive.store(false, Ordering::Release);
+                    worker.mark_failed();
                     warn!(
                         worker = worker.index,
                         reason,
@@ -509,9 +690,8 @@ fn spawn_peer_cache(
                     break;
                 }
                 Err(error) => {
-                    if worker.index != 0 {
-                        worker.available.store(false, Ordering::Release);
-                    }
+                    worker.updates_alive.store(false, Ordering::Release);
+                    worker.mark_failed();
                     warn!(
                         worker = worker.index,
                         %error,
@@ -562,8 +742,33 @@ fn worker_session_path(base: &Path, token: &str) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::{token_bot_id, worker_session_path};
+    use super::{
+        COOLING_DOWN, DEGRADED, HEALTHY, WAITING_FOR_CHANNEL, failure_cooldown_secs, token_bot_id,
+        worker_health_state, worker_session_path,
+    };
     use std::path::Path;
+
+    #[test]
+    fn health_state_requires_live_updates_channel_and_elapsed_cooldown() {
+        assert_eq!(worker_health_state(false, true, 0, 100), (DEGRADED, false));
+        assert_eq!(
+            worker_health_state(true, false, 0, 100),
+            (WAITING_FOR_CHANNEL, false)
+        );
+        assert_eq!(
+            worker_health_state(true, true, 101, 100),
+            (COOLING_DOWN, false)
+        );
+        assert_eq!(worker_health_state(true, true, 100, 100), (HEALTHY, true));
+    }
+
+    #[test]
+    fn worker_failure_cooldown_grows_and_caps() {
+        assert_eq!(failure_cooldown_secs(0), 15);
+        assert_eq!(failure_cooldown_secs(1), 15);
+        assert_eq!(failure_cooldown_secs(2), 30);
+        assert_eq!(failure_cooldown_secs(20), 300);
+    }
 
     #[test]
     fn token_identity_is_parsed_without_logging_secret() {

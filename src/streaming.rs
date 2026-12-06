@@ -1,6 +1,7 @@
 use crate::{
     AppState,
     auth::{LinkError, LinkSigner, LinkVerification, StreamPermit as UserStreamPermit},
+    download_bots::{DownloadBotPool, DownloadLease},
     metrics::{Backend, Endpoint, ErrorKind, Metrics},
     store::{FileEntry, FileIndex},
 };
@@ -118,9 +119,219 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/stream/{token}", get(stream_get).head(stream_head))
         .route("/download/{token}", get(download_get).head(download_head))
+        .route("/player/{token}", get(player_get))
         .route("/metrics", get(metrics_get))
         .route("/health", get(|| async { "ok" }))
         .with_state(state)
+}
+
+async fn player_get(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+    Query(query): Query<StreamQuery>,
+) -> Response<Body> {
+    state.metrics.record_endpoint(Endpoint::Player);
+    let Some(entry) = state.index.lookup(&token).await else {
+        state.metrics.record_error(ErrorKind::NotFound);
+        return finish_response(empty(StatusCode::NOT_FOUND), &state.metrics);
+    };
+    let settings = state.admin.snapshot().await;
+    let user_id = query
+        .uid
+        .as_deref()
+        .and_then(|value| value.parse::<i64>().ok());
+    if let Some(signer) =
+        LinkSigner::from_settings(state.config.signing_secret.as_deref(), &settings)
+    {
+        if let Err(error) = signer.verify(
+            &token,
+            query.expires.as_deref(),
+            query.sig.as_deref(),
+            user_id,
+        ) {
+            state.metrics.record_error(match error {
+                LinkError::Expired | LinkError::InvalidExpiry => ErrorKind::ExpiredLink,
+                _ => ErrorKind::Unauthorized,
+            });
+            return finish_entry_response(
+                &state.index,
+                &token,
+                empty(link_error_status(error)),
+                0,
+                &state.metrics,
+            )
+            .await;
+        }
+    }
+    if entry.revoked_at.is_some() {
+        state.metrics.record_error(ErrorKind::ExpiredLink);
+        return finish_entry_response(
+            &state.index,
+            &token,
+            empty(StatusCode::GONE),
+            0,
+            &state.metrics,
+        )
+        .await;
+    }
+    if entry
+        .expires_at
+        .is_some_and(|expires_at| expires_at <= unix_now())
+    {
+        state.metrics.record_error(ErrorKind::NotFound);
+        return finish_entry_response(
+            &state.index,
+            &token,
+            empty(StatusCode::NOT_FOUND),
+            0,
+            &state.metrics,
+        )
+        .await;
+    }
+    if settings.paused {
+        state.metrics.record_error(ErrorKind::Paused);
+        return finish_entry_response(
+            &state.index,
+            &token,
+            empty(StatusCode::SERVICE_UNAVAILABLE),
+            0,
+            &state.metrics,
+        )
+        .await;
+    }
+    if !settings.stream_enabled {
+        state.metrics.record_error(ErrorKind::Disabled);
+        return finish_entry_response(
+            &state.index,
+            &token,
+            empty(StatusCode::NOT_FOUND),
+            0,
+            &state.metrics,
+        )
+        .await;
+    }
+
+    let query_string = stream_query_string(&query);
+    let stream_url = format!(
+        "{}/stream/{token}{query_string}",
+        state.config.public_url.trim_end_matches('/')
+    );
+    let download_url = settings.download_enabled.then(|| {
+        format!(
+            "{}/download/{token}{query_string}",
+            state.config.public_url.trim_end_matches('/')
+        )
+    });
+    let html = player_document(&entry, &token, &stream_url, download_url.as_deref());
+    let mut response = Response::new(Body::from(html));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response.headers_mut().insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; media-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"),
+    );
+    finish_entry_response(&state.index, &token, response, 0, &state.metrics).await
+}
+
+fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    if bytes == 0 {
+        return "0 B".to_owned();
+    }
+    let mut value = bytes as f64;
+    let mut unit = 0usize;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit])
+}
+
+fn stream_query_string(query: &StreamQuery) -> String {
+    let mut pairs = Vec::new();
+    if let Some(expires) = &query.expires {
+        pairs.push(format!("expires={}", urlencoding::encode(expires)));
+    }
+    if let Some(signature) = &query.sig {
+        pairs.push(format!("sig={}", urlencoding::encode(signature)));
+    }
+    if let Some(uid) = &query.uid {
+        pairs.push(format!("uid={}", urlencoding::encode(uid)));
+    }
+    if pairs.is_empty() {
+        String::new()
+    } else {
+        format!("?{}", pairs.join("&"))
+    }
+}
+
+fn html_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn discard_prefix(chunk: &mut Vec<u8>, pending: &mut usize) -> bool {
+    let discard = (*pending).min(chunk.len());
+    chunk.drain(..discard);
+    *pending -= discard;
+    chunk.is_empty()
+}
+
+fn player_document(
+    entry: &FileEntry,
+    token: &str,
+    stream_url: &str,
+    download_url: Option<&str>,
+) -> String {
+    let title = html_escape(&entry.file_name);
+    let mime = html_escape(&entry.mime_type);
+    let source = html_escape(stream_url);
+    let token_attr = html_escape(token);
+    let download = download_url
+        .map(|url| {
+            format!(
+                "<a class=\"download\" href=\"{}\">下载文件</a>",
+                html_escape(url)
+            )
+        })
+        .unwrap_or_default();
+    let size = human_size(entry.file_size);
+    format!(
+        r#"<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{title}</title>
+<style>
+:root{{color-scheme:dark;font:16px/1.5 system-ui,sans-serif;background:#10131a;color:#f4f6fb}}*{{box-sizing:border-box}}body{{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px}}main{{width:min(100%,960px)}}h1{{font-size:clamp(1.1rem,3vw,1.7rem);overflow-wrap:anywhere}}.meta{{color:#aab3c3;font-size:.9rem;margin:.5rem 0 1rem}}video{{display:block;width:100%;max-height:75vh;background:#000;border-radius:12px}}.controls{{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:14px}}button,.download{{border:0;border-radius:8px;padding:10px 14px;background:#283246;color:#fff;text-decoration:none;cursor:pointer}}button:focus-visible,.download:focus-visible{{outline:2px solid #8cb4ff}}select{{background:#283246;color:#fff;border:0;border-radius:8px;padding:10px}}#status{{color:#aab3c3;margin-left:auto}}
+</style>
+</head>
+<body><main>
+<h1>{title}</h1><p class="meta">{size} · {mime}</p>
+<video id="player" controls playsinline preload="metadata" src="{source}" data-token="{token_attr}"></video>
+<div class="controls"><button id="back" type="button">后退 10 秒</button><button id="forward" type="button">前进 10 秒</button><label>速度 <select id="speed"><option>0.5</option><option>0.75</option><option selected>1</option><option>1.25</option><option>1.5</option><option>2</option></select></label><button id="fullscreen" type="button">全屏</button>{download}<span id="status" role="status">正在加载媒体信息</span></div>
+</main>
+<script>
+(()=>{{const v=document.getElementById('player'), key='tgfs-player:'+v.dataset.token, status=document.getElementById('status');let restored=false;v.addEventListener('loadedmetadata',()=>{{if(!restored){{restored=true;try{{const p=Number(localStorage.getItem(key));if(Number.isFinite(p)&&p>0&&p<v.duration-2)v.currentTime=p}}catch(_){{}}}}status.textContent=Number.isFinite(v.duration)?'时长 '+Math.floor(v.duration/60)+':'+String(Math.floor(v.duration%60)).padStart(2,'0'):'媒体已就绪'}});let saveTimer;v.addEventListener('timeupdate',()=>{{clearTimeout(saveTimer);saveTimer=setTimeout(()=>{{try{{localStorage.setItem(key,String(v.currentTime))}}catch(_){{}}}},500)}});document.getElementById('speed').addEventListener('change',e=>{{v.playbackRate=Number(e.target.value)}});document.getElementById('back').addEventListener('click',()=>{{v.currentTime=Math.max(0,v.currentTime-10)}});document.getElementById('forward').addEventListener('click',()=>{{v.currentTime=Math.min(v.duration||Infinity,v.currentTime+10)}});document.getElementById('fullscreen').addEventListener('click',()=>{{if(v.requestFullscreen)v.requestFullscreen();else if(v.webkitEnterFullscreen)v.webkitEnterFullscreen()}});v.addEventListener('error',()=>{{status.textContent='播放失败，请稍后重试或下载文件'}});document.addEventListener('keydown',e=>{{if(e.target instanceof HTMLInputElement||e.target instanceof HTMLSelectElement)return;if(e.key==='ArrowLeft')v.currentTime=Math.max(0,v.currentTime-10);if(e.key==='ArrowRight')v.currentTime=Math.min(v.duration||Infinity,v.currentTime+10)}})}})();
+</script></body></html>"#
+    )
 }
 
 async fn metrics_get(State(state): State<AppState>) -> Response<Body> {
@@ -507,7 +718,7 @@ async fn serve(
     response
         .headers_mut()
         .insert("x-tgfs-backend", HeaderValue::from_static("mtproto"));
-    let lease = match state.download_bots.acquire(&entry).await {
+    let initial_lease = match state.download_bots.acquire(&entry).await {
         Some(lease) => lease,
         None => {
             drop(permits);
@@ -522,11 +733,10 @@ async fn serve(
             .await;
         }
     };
-    let client = lease.client().clone();
-    let worker_index = lease.index();
-    let worker_label = lease.label().to_owned();
-    let Some((mut read_peer, mut read_message_id)) = lease.source(&entry).await else {
-        drop((permits, lease));
+    let worker_index = initial_lease.index();
+    let worker_label = initial_lease.label().to_owned();
+    let Some((mut read_peer, mut read_message_id)) = initial_lease.source(&entry).await else {
+        drop((permits, initial_lease));
         state.metrics.record_error(ErrorKind::Busy);
         return finish_entry_response(
             &state.index,
@@ -546,74 +756,92 @@ async fn serve(
     let entry = Arc::new(entry);
     let output = stream! {
         let _permits = permits;
-        let _lease = lease;
+        let mut active_lease = Some(initial_lease);
+        let mut excluded_bot_ids = vec![active_lease.as_ref().unwrap().bot_id()];
         let mut metrics = TransferMetrics::new(entry.token.clone(), worker_label.clone(), worker_index, backend, metrics_ref.clone());
         let mut offset = start;
         let mut retries = 0usize;
         let mut repaired = false;
-        let mut cached_media: Option<Arc<Media>> = None;
         while offset <= end {
-            let media = if let Some(media) = cached_media.as_ref() {
-                Arc::clone(media)
-            } else {
-                let result = timeout(
-                    stream_timeout,
-                    load_message_media(&client, read_peer.clone(), read_message_id),
-                ).await;
-                match result {
-                    Ok(Ok(media)) => {
-                        retries = 0;
-                        let media = Arc::new(media);
-                        cached_media = Some(Arc::clone(&media));
-                        media
-                    }
-                    Ok(Err(error)) => {
-                        let text = error.to_string();
-                        if worker_index == 0 && text.contains("CHANNEL_INVALID") && !repaired {
-                            repaired = true;
-                            if let Some(message_id) = repair_source_message(&client, &entry).await {
-                                let mut fixed = (*entry).clone();
-                                fixed.source_chat_id = fixed.owner_id;
-                                fixed.source_message_id = message_id;
-                                if let Err(error) = notify_state.index.insert(fixed).await {
-                                    warn!(%error, token = %entry.token, "回写源消息索引失败");
-                                }
-                                read_peer = PeerId::user(entry.owner_id)
-                                    .map(|peer| peer.to_ambient_ref())
-                                    .unwrap_or(read_peer);
-                                read_message_id = message_id;
-                                cached_media = None;
-                                info!(token = %entry.token, source_message_id = message_id, "已在读取失败后从发送者私聊重新定位原文件消息");
-                                continue;
+            let active = active_lease.as_ref().expect("active worker lease");
+            let client = active.client().clone();
+            let result = timeout(
+                stream_timeout,
+                load_message_media(&client, read_peer.clone(), read_message_id),
+            ).await;
+            let media = match result {
+                Ok(Ok(media)) => Arc::new(media),
+                Ok(Err(error)) => {
+                    let text = error.to_string();
+                    if active.index() == 0 && text.contains("CHANNEL_INVALID") && !repaired {
+                        repaired = true;
+                        if let Some(message_id) = repair_source_message(&client, &entry).await {
+                            let mut fixed = (*entry).clone();
+                            fixed.source_chat_id = fixed.owner_id;
+                            fixed.source_message_id = message_id;
+                            if let Err(error) = notify_state.index.insert(fixed).await {
+                                warn!(%error, token = %entry.token, "回写源消息索引失败");
                             }
+                            read_peer = PeerId::user(entry.owner_id)
+                                .map(|peer| peer.to_ambient_ref())
+                                .unwrap_or(read_peer);
+                            read_message_id = message_id;
+                            continue;
                         }
-                        if retries >= max_retries {
-                            let reason = format!("获取归档媒体失败：{error}");
-                            error!(token = %entry.token, worker = %worker_label, message_id = read_message_id, %reason, "流式读取终止");
+                    }
+                    if retries < max_retries {
+                        retries += 1;
+                        metrics_ref.record_mtproto_chunk_retry();
+                        warn!(%error, token = %entry.token, worker = %active.label(), attempt = retries, "获取 Telegram 媒体信息失败，正在重试");
+                        tokio::time::sleep(backoff(retries)).await;
+                        continue;
+                    }
+                    active.mark_failed();
+                    match acquire_next_source(&notify_state.download_bots, &entry, &mut excluded_bot_ids, &metrics_ref).await {
+                        Some((next, peer, message_id)) => {
+                            warn!(token = %entry.token, worker = next.label(), offset, "媒体信息读取失败，切换工作器并从当前 Range 偏移续传");
+                            read_peer = peer;
+                            read_message_id = message_id;
+                            retries = 0;
+                            repaired = false;
+                            active_lease = Some(next);
+                            continue;
+                        }
+                        None => {
+                            let reason = format!("所有媒体工作器均已失败：{error}");
                             notify_owner(&notify_state, &entry, &reason).await;
                             metrics_ref.record_error(ErrorKind::Stream);
                             yield Err::<Bytes, io::Error>(io::Error::other(reason));
                             break;
                         }
+                    }
+                }
+                Err(_) => {
+                    let error = "Telegram 媒体信息读取超时";
+                    if retries < max_retries {
                         retries += 1;
                         metrics_ref.record_mtproto_chunk_retry();
-                        warn!(%error, token = %entry.token, worker = %worker_label, attempt = retries, "获取 Telegram 媒体信息失败，正在重试");
                         tokio::time::sleep(backoff(retries)).await;
                         continue;
                     }
-                    Err(_) => {
-                        if retries >= max_retries {
-                            let reason = "Telegram 媒体信息请求超时".to_owned();
-                            error!(token = %entry.token, worker = %worker_label, message_id = read_message_id, %reason, "流式读取终止");
+                    active.mark_failed();
+                    match acquire_next_source(&notify_state.download_bots, &entry, &mut excluded_bot_ids, &metrics_ref).await {
+                        Some((next, peer, message_id)) => {
+                            warn!(token = %entry.token, worker = next.label(), offset, "媒体信息读取超时，切换工作器并从当前 Range 偏移续传");
+                            read_peer = peer;
+                            read_message_id = message_id;
+                            retries = 0;
+                            repaired = false;
+                            active_lease = Some(next);
+                            continue;
+                        }
+                        None => {
+                            let reason = format!("所有媒体工作器均已失败：{error}");
                             notify_owner(&notify_state, &entry, &reason).await;
                             metrics_ref.record_error(ErrorKind::Stream);
                             yield Err::<Bytes, io::Error>(io::Error::new(io::ErrorKind::TimedOut, reason));
                             break;
                         }
-                        retries += 1;
-                        metrics_ref.record_mtproto_chunk_retry();
-                        tokio::time::sleep(backoff(retries)).await;
-                        continue;
                     }
                 }
             };
@@ -621,7 +849,7 @@ async fn serve(
                 Media::Document(_) | Media::Photo(_) | Media::Sticker(_) => media.as_ref(),
                 _ => {
                     let reason = "归档消息中没有可下载的媒体";
-                    error!(token = %entry.token, worker = %worker_label, message_id = read_message_id, reason, "流式读取终止");
+                    error!(token = %entry.token, worker = %active_lease.as_ref().unwrap().label(), message_id = read_message_id, reason, "流式读取终止");
                     notify_owner(&notify_state, &entry, reason).await;
                     metrics_ref.record_error(ErrorKind::Stream);
                     yield Err::<Bytes, io::Error>(io::Error::other(reason));
@@ -631,27 +859,22 @@ async fn serve(
             let aligned = (offset / chunk_size as u64) * chunk_size as u64;
             let skip_chunks = (aligned / chunk_size as u64) as i32;
             let discard = (offset - aligned) as usize;
-            let mut iter = client.iter_download(downloadable)
+            let current_client = active_lease.as_ref().unwrap().client().clone();
+            let mut iter = current_client.iter_download(downloadable)
                 .chunk_size(chunk_size as i32)
                 .skip_chunks(skip_chunks);
-            let mut first = true;
+            let mut discard_remaining = discard;
+            let mut retry_same_worker = false;
+            let mut switch_worker = false;
             let mut download_error = None;
             loop {
                 metrics_ref.record_mtproto_chunk_request();
                 match timeout(stream_timeout, iter.next()).await {
                     Ok(Ok(Some(mut chunk))) => {
                         retries = 0;
-                        if first && discard > 0 {
-                            first = false;
-                            if discard >= chunk.len() {
-                                offset += chunk.len() as u64;
-                                continue;
-                            }
-                            chunk.drain(..discard);
-                        } else {
-                            first = false;
+                        if discard_prefix(&mut chunk, &mut discard_remaining) {
+                            continue;
                         }
-                        if chunk.is_empty() { continue; }
                         let remaining = (end - offset + 1) as usize;
                         if chunk.len() > remaining { chunk.truncate(remaining); }
                         offset += chunk.len() as u64;
@@ -662,36 +885,87 @@ async fn serve(
                     }
                     Ok(Ok(None)) => {
                         download_error = Some("Telegram 媒体读取提前结束".to_owned());
+                        if retries < max_retries {
+                            retries += 1;
+                            metrics_ref.record_mtproto_chunk_retry();
+                            warn!(token = %entry.token, offset, attempt = retries, "Telegram 媒体读取提前结束，正在重试");
+                            tokio::time::sleep(backoff(retries)).await;
+                            retry_same_worker = true;
+                        } else {
+                            switch_worker = true;
+                        }
                         break;
                     }
                     Ok(Err(error)) => {
                         download_error = Some(error.to_string());
+                        if retries < max_retries {
+                            retries += 1;
+                            metrics_ref.record_mtproto_chunk_retry();
+                            warn!(%error, token = %entry.token, offset, attempt = retries, "Telegram 媒体下载失败，正在重试");
+                            tokio::time::sleep(backoff(retries)).await;
+                            retry_same_worker = true;
+                        } else {
+                            switch_worker = true;
+                        }
                         break;
                     }
                     Err(_) => {
                         download_error = Some("Telegram 媒体读取超时".to_owned());
+                        if retries < max_retries {
+                            retries += 1;
+                            metrics_ref.record_mtproto_chunk_retry();
+                            warn!(token = %entry.token, offset, attempt = retries, "Telegram 媒体下载超时，正在重试");
+                            tokio::time::sleep(backoff(retries)).await;
+                            retry_same_worker = true;
+                        } else {
+                            switch_worker = true;
+                        }
                         break;
                     }
                 }
             }
-            if offset > end { break; }
-            if let Some(error) = download_error {
-                if retries >= max_retries {
-                    let reason = format!("Telegram 媒体下载失败：{error}");
-                    error!(token = %entry.token, worker = %worker_label, message_id = read_message_id, offset, %reason, "流式读取终止");
-                    notify_owner(&notify_state, &entry, &reason).await;
-                    metrics_ref.record_error(ErrorKind::Stream);
-                    yield Err::<Bytes, io::Error>(io::Error::other(reason));
-                    break;
-                }
-                retries += 1;
-                metrics_ref.record_mtproto_chunk_retry();
-                warn!(token = %entry.token, worker = %worker_label, offset, attempt = retries, %error, "Telegram 媒体下载失败，正在重试");
-                tokio::time::sleep(backoff(retries)).await;
+            if offset > end {
+                break;
+            }
+            if retry_same_worker {
                 continue;
             }
+            if switch_worker {
+                if let Some(old) = active_lease.take() { old.mark_failed(); }
+                match acquire_next_source(&notify_state.download_bots, &entry, &mut excluded_bot_ids, &metrics_ref).await {
+                    Some((next, peer, message_id)) => {
+                        warn!(token = %entry.token, worker = next.label(), offset, "媒体分片读取失败，切换工作器并从当前 Range 偏移续传");
+                        read_peer = peer;
+                        read_message_id = message_id;
+                        retries = 0;
+                        repaired = false;
+                        active_lease = Some(next);
+                        continue;
+                    }
+                    None => {
+                        let reason = format!(
+                            "所有媒体工作器均已失败：{}",
+                            download_error
+                                .as_deref()
+                                .unwrap_or("Telegram 分片读取失败")
+                        );
+                        notify_owner(&notify_state, &entry, &reason).await;
+                        metrics_ref.record_error(ErrorKind::Stream);
+                        yield Err::<Bytes, io::Error>(io::Error::other(reason));
+                        break;
+                    }
+                }
+            }
+            if let Some(error) = download_error {
+                if let Some(active) = active_lease.as_ref() { active.mark_failed(); }
+                let reason = format!("Telegram 媒体读取失败：{error}");
+                notify_owner(&notify_state, &entry, &reason).await;
+                metrics_ref.record_error(ErrorKind::Stream);
+                yield Err::<Bytes, io::Error>(io::Error::other(reason));
+                break;
+            }
             let reason = "Telegram 返回的数据少于索引记录的文件大小";
-            error!(token = %entry.token, worker = %worker_label, message_id = read_message_id, offset, reason, "流式读取终止");
+            if let Some(active) = active_lease.as_ref() { active.mark_failed(); }
             notify_owner(&notify_state, &entry, reason).await;
             metrics_ref.record_error(ErrorKind::Stream);
             yield Err::<Bytes, io::Error>(io::Error::new(io::ErrorKind::UnexpectedEof, reason));
@@ -721,6 +995,24 @@ fn link_error_status(error: LinkError) -> StatusCode {
 
 fn backoff(attempt: usize) -> Duration {
     Duration::from_millis(100u64.saturating_mul(1 << attempt.min(7)))
+}
+
+async fn acquire_next_source(
+    pool: &DownloadBotPool,
+    entry: &FileEntry,
+    excluded_bot_ids: &mut Vec<i64>,
+    metrics: &Metrics,
+) -> Option<(DownloadLease, PeerRef, i32)> {
+    loop {
+        let lease = pool.acquire_excluding(entry, excluded_bot_ids).await?;
+        let bot_id = lease.bot_id();
+        excluded_bot_ids.push(bot_id);
+        if let Some((peer, message_id)) = lease.source(entry).await {
+            metrics.record_worker_failover();
+            return Some((lease, peer, message_id));
+        }
+        lease.mark_failed();
+    }
 }
 
 /// 旧版索引没有记录发送者私聊的消息 id，只有频道副本消息 id。
@@ -996,9 +1288,97 @@ async fn notify_owner(state: &AppState, entry: &FileEntry, reason: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{StreamQuery, content_disposition, link_error_status, parse_range};
+    use super::{
+        StreamQuery, content_disposition, discard_prefix, html_escape, link_error_status,
+        parse_range, player_document, stream_query_string,
+    };
     use crate::auth::{LinkError, LinkSigner, LinkVerification};
     use axum::http::{HeaderValue, StatusCode};
+
+    #[test]
+    fn range_resume_discards_prefix_across_short_upstream_chunks() {
+        let mut pending = 1_000;
+        let mut first = vec![1; 500];
+        assert!(discard_prefix(&mut first, &mut pending));
+        assert!(first.is_empty());
+        assert_eq!(pending, 500);
+
+        let mut second = vec![2; 600];
+        assert!(!discard_prefix(&mut second, &mut pending));
+        assert_eq!(pending, 0);
+        assert_eq!(second, vec![2; 100]);
+    }
+
+    #[test]
+    fn player_page_escapes_metadata_and_keeps_signed_range_sources() {
+        let entry = crate::store::FileEntry {
+            token: "token-1".to_owned(),
+            channel_message_id: 1,
+            file_name: "<video>&\".mp4".to_owned(),
+            file_size: 2048,
+            mime_type: "video/mp4".to_owned(),
+            file_unique_id: "unique".to_owned(),
+            owner_id: 1,
+            source_chat_id: 1,
+            source_message_id: 1,
+            file_id: String::new(),
+            expires_at: None,
+            revoked_at: None,
+            access: Default::default(),
+        };
+        let query = StreamQuery {
+            expires: Some("1700000000".into()),
+            sig: Some("a&b".into()),
+            uid: Some("7".into()),
+        };
+        let query_string = stream_query_string(&query);
+        assert_eq!(query_string, "?expires=1700000000&sig=a%26b&uid=7");
+        let page = player_document(
+            &entry,
+            "token-1",
+            &format!("https://media.example/stream/token-1{query_string}"),
+            Some("https://media.example/download/token-1?sig=a%26b"),
+        );
+        assert!(page.contains("<video id=\"player\" controls playsinline preload=\"metadata\""));
+        assert!(page.contains("&lt;video&gt;&amp;&quot;.mp4"));
+        assert!(page.contains("/stream/token-1?expires=1700000000&amp;sig=a%26b&amp;uid=7"));
+        assert!(page.contains("localStorage"));
+        assert!(page.contains("playbackRate"));
+        assert!(page.contains("下载文件"));
+        assert!(html_escape("'\"<&>") == "&#39;&quot;&lt;&amp;&gt;");
+    }
+
+    #[test]
+    fn player_document_omits_disabled_download_link() {
+        let entry = crate::store::FileEntry {
+            token: "t".into(),
+            channel_message_id: 1,
+            file_name: "clip.mp4".into(),
+            file_size: 0,
+            mime_type: "video/mp4".into(),
+            file_unique_id: "u".into(),
+            owner_id: 1,
+            source_chat_id: 1,
+            source_message_id: 1,
+            file_id: String::new(),
+            expires_at: None,
+            revoked_at: None,
+            access: Default::default(),
+        };
+        let page = player_document(&entry, "t", "/stream/t", None);
+        assert!(!page.contains("class=\"download\""));
+        assert!(page.contains("video/mp4"));
+    }
+
+    #[test]
+    fn signed_query_is_url_encoded_without_losing_fields() {
+        let query = StreamQuery {
+            expires: Some("100".into()),
+            sig: Some("x/y?z".into()),
+            uid: None,
+        };
+        assert_eq!(stream_query_string(&query), "?expires=100&sig=x%2Fy%3Fz");
+    }
 
     #[test]
     fn signed_query_requires_valid_user_binding() {

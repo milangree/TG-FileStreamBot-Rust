@@ -1255,20 +1255,26 @@ async fn link_panel(_state: &AppState) -> (String, serde_json::Value) {
 
 async fn download_bots_panel(state: &AppState) -> (String, serde_json::Value) {
     let settings = state.admin.snapshot().await;
+    let health = state.download_bots.health_snapshot().await;
     let active_workers = state.download_bots.worker_ids().await;
     let mut lines = vec!["<b>分流 Bot 管理</b>".to_owned(), "分流 Bot 仅处理媒体读取；主 Bot 保持唯一更新与归档入口。令牌不会显示。目标群组/频道需管理员手动让 Bot 加入。".to_owned()];
     let mut rows = Vec::new();
     for bot in &settings.download_bots {
+        let worker_health = health.iter().find(|worker| worker.bot_id == bot.bot_id);
         let active = active_workers.contains(&bot.bot_id);
         let target = bot
             .target_chat_id
             .map(|id| id.to_string())
             .unwrap_or_else(|| "未设置".into());
         lines.push(format!(
-            "Bot <code>{}</code>：{}，目标 chat_id：<code>{}</code>",
+            "Bot <code>{}</code>：{}，工作池：{}，活动传输：{}，连续失败：{}，目标 chat_id：<code>{}</code>，最后检查：<code>{}</code>",
             bot.bot_id,
-            if active { "运行中" } else { "已停用" },
-            target
+            worker_health.map(|worker| worker.status).unwrap_or("未连接"),
+            if active { "启用" } else { "已停用" },
+            worker_health.map(|worker| worker.active).unwrap_or_default(),
+            worker_health.map(|worker| worker.consecutive_failures).unwrap_or_default(),
+            target,
+            worker_health.map(|worker| worker.last_checked_at).unwrap_or_default(),
         ));
         rows.push(serde_json::json!([
             nav_button(
@@ -1720,7 +1726,7 @@ async fn process_message(
                 public_link(
                     &state.config,
                     &settings,
-                    "stream",
+                    "player",
                     &existing.token,
                     owner_id,
                 )
@@ -1807,7 +1813,7 @@ async fn process_message(
     // 下载链接只使用随机 hash，文件名由服务端 Content-Disposition 自动识别
     let download = public_link(&state.config, &settings, "download", &token, owner_id);
     let stream =
-        inline_playback.then(|| public_link(&state.config, &settings, "stream", &token, owner_id));
+        inline_playback.then(|| public_link(&state.config, &settings, "player", &token, owner_id));
     let mut reply = format!(
         "文件名：<code>{}</code>\n文件大小：<code>{}</code>\n\n下载地址：<code>{}</code>",
         escape_html(&file_name),
@@ -1859,10 +1865,10 @@ fn supports_inline_playback(file_name: &str, mime_type: &str) -> bool {
         && (mime.starts_with("video/") || VIDEO_EXTENSIONS.iter().any(|item| *item == extension))
 }
 
-fn file_keyboard(download_url: &str, stream_url: Option<&str>) -> serde_json::Value {
-    let mut buttons = Vec::with_capacity(if stream_url.is_some() { 2 } else { 1 });
-    if let Some(stream_url) = stream_url {
-        buttons.push(serde_json::json!({"text": "在线播放", "url": stream_url}));
+fn file_keyboard(download_url: &str, player_url: Option<&str>) -> serde_json::Value {
+    let mut buttons = Vec::with_capacity(if player_url.is_some() { 2 } else { 1 });
+    if let Some(player_url) = player_url {
+        buttons.push(serde_json::json!({"text": "在线播放", "url": player_url}));
     }
     buttons.push(serde_json::json!({"text": "下载", "url": download_url}));
     serde_json::json!({"inline_keyboard": [buttons]})

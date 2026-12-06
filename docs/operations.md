@@ -26,7 +26,7 @@ sudo tar -czf tgfsb-data-$(date +%F).tar.gz -C /opt/tg-filestreambot data fsb.en
 | 源码 systemd | `git pull && cargo build --locked --release`，替换可执行文件后重启 |
 | install.sh | 菜单第 8 项 |
 
-管理面板的运行策略会立即生效，包括链接令牌初始长度；令牌长度只影响之后新归档的文件，已有链接保持不变。动态添加的分流 Bot token 保存在 `ADMIN_SETTINGS_FILE`；备份该文件时按凭据保护，面板状态和日志会隐藏令牌。目标群组/频道的接入流程需要具备管理权限的用户实际邀请分流 Bot 加入；主 Bot 需有权限创建邀请链接并提升成员。监听地址、公开 URL、Bot 身份与令牌、归档频道、数据路径、管理员 ID 和签名密钥属于部署配置，修改后需要重启。
+管理面板的运行策略会立即生效，包括链接令牌初始长度；令牌长度只影响之后新归档的文件，已有链接保持不变。动态添加的分流 Bot token 保存在 `ADMIN_SETTINGS_FILE`；备份该文件时按凭据保护，面板状态和日志会隐藏令牌。目标群组/频道的接入流程需要具备管理权限的用户实际邀请分流 Bot 加入；主 Bot 需有权限创建邀请链接并提升成员。工作器健康状态每 30 秒检查；更新流断开、频道引用缺失或 MTProto 读取连续失败时会标为不可用。传输达到重试上限后会切换其他可用工作器，并从当前 Range 偏移续传。可通过健康检查从冷却状态恢复的工作器会重新加入池；更新流退出的工作器保持停用，需重启服务恢复。监听地址、公开 URL、Bot 身份与令牌、归档频道、数据路径、管理员 ID 和签名密钥属于部署配置，修改后需要重启。
 
 ## 恢复
 
@@ -63,7 +63,8 @@ curl -fsS http://127.0.0.1:8080/health          # 期望输出：ok
 
 # 2. 私聊机器人发送 /start，应收到欢迎与用法说明
 
-# 3. 私聊发送一个文件，应收到「在线播放」「下载」按钮
+# 3. 私聊发送视频，应收到“在线播放”“下载”按钮；在线播放打开轻量 HTML5 播放器页
+# 非视频文件只显示下载按钮；播放器使用现有 /stream Range 接口，旧直链仍兼容
 
 # 4. 校验下载接口与 Range
 curl -sI "https://files.example.com/download/<令牌>"    # 200，包含 accept-ranges: bytes
@@ -78,10 +79,12 @@ journalctl -u tg-filestreambot --since '10 min ago' --no-pager | grep -E '已加
 # 应看到 source=environment_defaults 或 source=admin_settings_file、chunk_size_bytes=65536/131072/262144/524288，
 # 以及 media_workers 数量；公开频道配置 LOG_CHANNEL_USERNAME 后子 Bot 应在启动时就绪，私有频道则需首次归档更新后出现“媒体工作器已就绪”。
 
-# 7. Prometheus 指标与 Range 诊断
+# 7. Prometheus 指标、播放器与工作器诊断
 curl -fsS http://127.0.0.1:8080/metrics | grep tg_filestream_
+curl -fsS "https://files.example.com/player/<视频令牌>" | grep -E '<video|controls'
 curl -sD - -o /dev/null -r 0-1023 "https://files.example.com/download/<令牌>"
-# 响应应包含 X-TGFS-Range、X-TGFS-Backend、X-TGFS-Chunk-Size；/metrics 不包含 token、文件名或用户 ID。
+# Range响应应包含 X-TGFS-Range、X-TGFS-Backend、X-TGFS-Chunk-Size；指标不包含token、文件名或用户ID
+# 管理面板的“分流 Bot”页显示最后健康状态；服务每30秒探测，失败传输切换工作器并从当前Range偏移续传
 ```
 
 ## 链接撤销与访问记录

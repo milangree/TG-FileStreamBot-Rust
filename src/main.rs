@@ -322,6 +322,25 @@ async fn main() -> Result<()> {
     )
     .await?;
     let metrics = Arc::new(metrics::Metrics::default());
+    let health_bots = download_bots.clone();
+    let health_metrics = Arc::clone(&metrics);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(30));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let summary = health_bots.check_health().await;
+            for healthy in &summary.outcomes {
+                health_metrics.record_worker_health_check(*healthy);
+            }
+            info!(
+                workers = summary.outcomes.len(),
+                healthy = summary.healthy(),
+                failed = summary.failed(),
+                "媒体工作器健康检查完成"
+            );
+        }
+    });
     let state = AppState {
         metrics,
         stream_active: Arc::new(AtomicUsize::new(0)),

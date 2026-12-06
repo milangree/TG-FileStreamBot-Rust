@@ -13,6 +13,10 @@ pub struct Metrics {
     stream_requests_total: AtomicU64,
     download_requests_total: AtomicU64,
     metrics_requests_total: AtomicU64,
+    player_requests_total: AtomicU64,
+    worker_health_checks_total: AtomicU64,
+    worker_health_failures_total: AtomicU64,
+    worker_failovers_total: AtomicU64,
     http_status_200_total: AtomicU64,
     http_status_206_total: AtomicU64,
     http_status_404_total: AtomicU64,
@@ -54,6 +58,7 @@ pub enum Endpoint {
     Stream,
     Download,
     Metrics,
+    Player,
 }
 
 #[derive(Clone, Copy)]
@@ -81,7 +86,19 @@ impl Metrics {
             Endpoint::Stream => increment(&self.stream_requests_total),
             Endpoint::Download => increment(&self.download_requests_total),
             Endpoint::Metrics => increment(&self.metrics_requests_total),
+            Endpoint::Player => increment(&self.player_requests_total),
         }
+    }
+
+    pub fn record_worker_health_check(&self, healthy: bool) {
+        increment(&self.worker_health_checks_total);
+        if !healthy {
+            increment(&self.worker_health_failures_total);
+        }
+    }
+
+    pub fn record_worker_failover(&self) {
+        increment(&self.worker_failovers_total);
     }
 
     pub fn record_http_status(&self, status: u16) {
@@ -206,6 +223,34 @@ impl Metrics {
             "counter",
             "指标抓取请求数",
             self.metrics_requests_total.load(Ordering::Relaxed),
+        );
+        line(
+            &mut output,
+            "tg_filestream_player_requests_total",
+            "counter",
+            "播放器页面请求数",
+            self.player_requests_total.load(Ordering::Relaxed),
+        );
+        line(
+            &mut output,
+            "tg_filestream_worker_health_checks_total",
+            "counter",
+            "分流 Bot 健康检查次数",
+            self.worker_health_checks_total.load(Ordering::Relaxed),
+        );
+        line(
+            &mut output,
+            "tg_filestream_worker_health_failures_total",
+            "counter",
+            "分流 Bot 健康检查失败次数",
+            self.worker_health_failures_total.load(Ordering::Relaxed),
+        );
+        line(
+            &mut output,
+            "tg_filestream_worker_failovers_total",
+            "counter",
+            "流传输切换分流 Bot 次数",
+            self.worker_failovers_total.load(Ordering::Relaxed),
         );
 
         let _ = writeln!(
@@ -528,6 +573,9 @@ mod tests {
     fn renders_prometheus_metrics_without_high_cardinality_labels() {
         let metrics = Metrics::default();
         metrics.record_endpoint(Endpoint::Download);
+        metrics.record_endpoint(Endpoint::Player);
+        metrics.record_worker_health_check(false);
+        metrics.record_worker_failover();
         metrics.record_http_status(206);
         metrics.record_error(ErrorKind::Unauthorized);
         metrics.record_error(ErrorKind::ExpiredLink);
@@ -546,6 +594,10 @@ mod tests {
 
         let output = metrics.render(2, 3);
         assert!(output.contains("tg_filestream_stream_active 2"));
+        assert!(output.contains("tg_filestream_player_requests_total 1"));
+        assert!(output.contains("tg_filestream_worker_health_checks_total 1"));
+        assert!(output.contains("tg_filestream_worker_health_failures_total 1"));
+        assert!(output.contains("tg_filestream_worker_failovers_total 1"));
         assert!(output.contains("tg_filestream_http_responses_total{status=\"206\"} 1"));
         assert!(output.contains("tg_filestream_http_responses_total{status=\"401\"} 2"));
         assert!(output.contains("tg_filestream_http_responses_total{status=\"410\"} 1"));
