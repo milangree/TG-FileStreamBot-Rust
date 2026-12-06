@@ -2,7 +2,7 @@ use crate::{
     AppState,
     auth::{LinkError, LinkSigner, LinkVerification, StreamPermit as UserStreamPermit},
     metrics::{Backend, Endpoint, ErrorKind, Metrics},
-    store::FileEntry,
+    store::{FileEntry, FileIndex},
 };
 use async_stream::stream;
 use axum::{
@@ -23,7 +23,7 @@ use std::{
         Arc, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::time::timeout;
 use tracing::{error, info, warn};
@@ -142,6 +142,26 @@ fn finish_response(response: Response<Body>, metrics: &Metrics) -> Response<Body
     response
 }
 
+async fn finish_entry_response(
+    index: &FileIndex,
+    token: &str,
+    response: Response<Body>,
+    bytes: u64,
+    metrics: &Metrics,
+) -> Response<Body> {
+    index
+        .record_access(token, response.status().as_u16(), bytes, unix_now())
+        .await;
+    finish_response(response, metrics)
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or_default()
+}
+
 async fn stream_head(
     State(state): State<AppState>,
     Path(token): Path<String>,
@@ -226,7 +246,7 @@ async fn serve(
         Endpoint::Stream
     };
     state.metrics.record_endpoint(endpoint);
-    let Some(entry) = state.index.get(&token).await else {
+    let Some(entry) = state.index.lookup(&token).await else {
         warn!(%token, "索引中不存在该 token");
         state.metrics.record_error(ErrorKind::NotFound);
         return finish_response(empty(StatusCode::NOT_FOUND), &state.metrics);
@@ -251,19 +271,65 @@ async fn serve(
                     _ => ErrorKind::Unauthorized,
                 });
                 warn!(%token, %error, "拒绝无效或过期的签名链接");
-                return finish_response(empty(link_error_status(error)), &state.metrics);
+                return finish_entry_response(
+                    &state.index,
+                    &token,
+                    empty(link_error_status(error)),
+                    0,
+                    &state.metrics,
+                )
+                .await;
             }
         }
+    }
+    if entry.revoked_at.is_some() {
+        state.metrics.record_error(ErrorKind::ExpiredLink);
+        return finish_entry_response(
+            &state.index,
+            &token,
+            empty(StatusCode::GONE),
+            0,
+            &state.metrics,
+        )
+        .await;
+    }
+    if entry
+        .expires_at
+        .is_some_and(|expires_at| expires_at <= unix_now())
+    {
+        state.metrics.record_error(ErrorKind::NotFound);
+        return finish_entry_response(
+            &state.index,
+            &token,
+            empty(StatusCode::NOT_FOUND),
+            0,
+            &state.metrics,
+        )
+        .await;
     }
     if settings.paused {
         warn!(token = %token, "服务处于暂停状态，拒绝流式请求");
         state.metrics.record_error(ErrorKind::Paused);
-        return finish_response(empty(StatusCode::SERVICE_UNAVAILABLE), &state.metrics);
+        return finish_entry_response(
+            &state.index,
+            &token,
+            empty(StatusCode::SERVICE_UNAVAILABLE),
+            0,
+            &state.metrics,
+        )
+        .await;
     }
     if (attachment && !settings.download_enabled) || (!attachment && !settings.stream_enabled) {
         warn!(token = %token, attachment, "对应的播放/下载功能已被管理员关闭");
         state.metrics.record_error(ErrorKind::Disabled);
-        return finish_response(empty(StatusCode::NOT_FOUND), &state.metrics);
+        return finish_entry_response(
+            &state.index,
+            &token,
+            empty(StatusCode::NOT_FOUND),
+            0,
+            &state.metrics,
+        )
+        .await;
     }
     let size = entry.file_size;
     let range = match parse_range(headers.get(header::RANGE), size) {
@@ -275,7 +341,7 @@ async fn serve(
             }
             state.metrics.record_invalid_range();
             state.metrics.record_error(ErrorKind::InvalidRange);
-            return finish_response(response, &state.metrics);
+            return finish_entry_response(&state.index, &token, response, 0, &state.metrics).await;
         }
     };
     let (start, end, partial) = range
@@ -329,7 +395,18 @@ async fn serve(
             .unwrap_or(HeaderValue::from_static("0")),
     );
     if method == Method::HEAD || content_length == 0 {
-        return finish_response(response, &state.metrics);
+        return finish_entry_response(
+            &state.index,
+            &token,
+            response,
+            if method == Method::HEAD {
+                0
+            } else {
+                content_length
+            },
+            &state.metrics,
+        )
+        .await;
     }
 
     let user_permit = match state
@@ -340,7 +417,14 @@ async fn serve(
         Err(error) => {
             warn!(token = %entry.token, %error, "用户流式并发已达上限");
             state.metrics.record_error(ErrorKind::Busy);
-            return finish_response(empty(StatusCode::TOO_MANY_REQUESTS), &state.metrics);
+            return finish_entry_response(
+                &state.index,
+                &token,
+                empty(StatusCode::TOO_MANY_REQUESTS),
+                0,
+                &state.metrics,
+            )
+            .await;
         }
     };
     let global_permit =
@@ -349,7 +433,14 @@ async fn serve(
             None => {
                 drop(user_permit);
                 state.metrics.record_error(ErrorKind::Busy);
-                return finish_response(empty(StatusCode::SERVICE_UNAVAILABLE), &state.metrics);
+                return finish_entry_response(
+                    &state.index,
+                    &token,
+                    empty(StatusCode::SERVICE_UNAVAILABLE),
+                    0,
+                    &state.metrics,
+                )
+                .await;
             }
         };
     let permits = StreamPermits {
@@ -391,6 +482,15 @@ async fn serve(
                     metrics.record_transfer(Backend::BotApi, bytes, started.elapsed());
                 };
                 *response.body_mut() = Body::from_stream(output);
+                state
+                    .index
+                    .record_access(
+                        &token,
+                        response.status().as_u16(),
+                        content_length,
+                        unix_now(),
+                    )
+                    .await;
                 state.metrics.record_http_status(response.status().as_u16());
                 info!(token = %entry.token, start, end, partial, "已通过 Bot API 开始传输");
                 return response;
@@ -412,7 +512,14 @@ async fn serve(
         None => {
             drop(permits);
             state.metrics.record_error(ErrorKind::Busy);
-            return finish_response(empty(StatusCode::SERVICE_UNAVAILABLE), &state.metrics);
+            return finish_entry_response(
+                &state.index,
+                &token,
+                empty(StatusCode::SERVICE_UNAVAILABLE),
+                0,
+                &state.metrics,
+            )
+            .await;
         }
     };
     let client = lease.client().clone();
@@ -421,7 +528,14 @@ async fn serve(
     let Some((mut read_peer, mut read_message_id)) = lease.source(&entry).await else {
         drop((permits, lease));
         state.metrics.record_error(ErrorKind::Busy);
-        return finish_response(empty(StatusCode::SERVICE_UNAVAILABLE), &state.metrics);
+        return finish_entry_response(
+            &state.index,
+            &token,
+            empty(StatusCode::SERVICE_UNAVAILABLE),
+            0,
+            &state.metrics,
+        )
+        .await;
     };
     info!(token = %entry.token, worker = %worker_label, start, end, partial, "开始流式传输");
     let notify_state = state.clone();
@@ -461,7 +575,7 @@ async fn serve(
                                 let mut fixed = (*entry).clone();
                                 fixed.source_chat_id = fixed.owner_id;
                                 fixed.source_message_id = message_id;
-                                if let Err(error) = state.index.insert(fixed).await {
+                                if let Err(error) = notify_state.index.insert(fixed).await {
                                     warn!(%error, token = %entry.token, "回写源消息索引失败");
                                 }
                                 read_peer = PeerId::user(entry.owner_id)
@@ -585,6 +699,15 @@ async fn serve(
         }
     };
     *response.body_mut() = Body::from_stream(output);
+    state
+        .index
+        .record_access(
+            &token,
+            response.status().as_u16(),
+            content_length,
+            unix_now(),
+        )
+        .await;
     state.metrics.record_http_status(response.status().as_u16());
     response
 }

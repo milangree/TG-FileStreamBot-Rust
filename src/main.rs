@@ -40,6 +40,12 @@ pub enum PendingInput {
     SetWorkerTargetChat(i64),
     /// 删除分流 Bot ID
     RemoveDownloadBot,
+    /// 查看文件链接的访问摘要
+    LinkAccess,
+    /// 撤销文件链接
+    LinkRevoke,
+    /// 恢复文件链接
+    LinkRestore,
 }
 
 #[derive(Clone)]
@@ -266,6 +272,17 @@ async fn main() -> Result<()> {
         now = startup_now,
         "启动时清理过期索引条目与频道归档"
     );
+    let audit_index = index.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(30));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            if let Err(error) = audit_index.flush_access().await {
+                error!(%error, "定期保存文件访问摘要失败");
+            }
+        }
+    });
     let cleanup_index = index.clone();
     let cleanup_config = config.clone();
     tokio::spawn(async move {
@@ -323,6 +340,7 @@ async fn main() -> Result<()> {
             tracing::error!(%error, "Bot API 长轮询已停止");
         }
     });
+    let final_audit_index = state.index.clone();
     let app = streaming::router(state);
     let listener = tokio::net::TcpListener::bind(config.bind)
         .await
@@ -331,6 +349,10 @@ async fn main() -> Result<()> {
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
+    final_audit_index
+        .flush_access()
+        .await
+        .context("保存文件访问摘要失败")?;
     Ok(())
 }
 

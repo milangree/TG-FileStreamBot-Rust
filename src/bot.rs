@@ -4,7 +4,7 @@ use crate::{
     admin::{FILE_TYPE_KEYS, file_type_label},
     auth::LinkSigner,
     config::Config,
-    store::{FileEntry, FileIndex, make_hash},
+    store::{AccessSummary, FileEntry, FileIndex, make_hash},
 };
 use anyhow::{Context, Result};
 use reqwest::Client as HttpClient;
@@ -456,6 +456,9 @@ async fn handle_pending_input(
             | crate::PendingInput::AddDownloadBot
             | crate::PendingInput::SetWorkerTargetChat(_)
             | crate::PendingInput::RemoveDownloadBot
+            | crate::PendingInput::LinkAccess
+            | crate::PendingInput::LinkRevoke
+            | crate::PendingInput::LinkRestore
     ) && message.chat.kind != "private"
     {
         state.pending.write().await.remove(&user_id);
@@ -570,6 +573,35 @@ async fn handle_pending_input(
                 )
                 .await?;
             }
+            state.pending.write().await.remove(&user_id);
+            return Ok(true);
+        }
+        crate::PendingInput::LinkAccess => {
+            let reply = match state.index.lookup(text).await {
+                Some(entry) => file_access_text(&entry),
+                None => "未找到对应文件链接。".to_owned(),
+            };
+            send_html(http, &state.config, message.chat.id, &reply).await?;
+            state.pending.write().await.remove(&user_id);
+            return Ok(true);
+        }
+        crate::PendingInput::LinkRevoke | crate::PendingInput::LinkRestore => {
+            let revoked = matches!(pending, crate::PendingInput::LinkRevoke);
+            let updated = state.index.set_revoked(text, revoked, unix_now()).await?;
+            let reply = match updated {
+                Some(entry) if revoked => format!(
+                    "链接已撤销：<code>{}</code>\n文件：<code>{}</code>\n后续请求返回 HTTP 410。",
+                    escape_html(text),
+                    escape_html(&entry.file_name),
+                ),
+                Some(entry) => format!(
+                    "链接已恢复：<code>{}</code>\n文件：<code>{}</code>\n如果文件已过期，仍需按过期策略处理。",
+                    escape_html(text),
+                    escape_html(&entry.file_name),
+                ),
+                None => "未找到对应文件链接。".to_owned(),
+            };
+            send_html(http, &state.config, message.chat.id, &reply).await?;
             state.pending.write().await.remove(&user_id);
             return Ok(true);
         }
@@ -696,6 +728,7 @@ async fn process_callback(
             "bots" => download_bots_panel(state).await,
             "runtime" => runtime_panel(state).await,
             "security" => security_panel(state).await,
+            "links" => link_panel(state).await,
             "admin" => admin_panel(state).await,
             _ => admin_panel(state).await,
         };
@@ -825,12 +858,21 @@ async fn process_callback(
     // 管理员：对话式输入
     if matches!(
         action,
-        "input:authorize" | "input:revoke" | "input:worker_add" | "input:worker_remove"
+        "input:authorize"
+            | "input:revoke"
+            | "input:worker_add"
+            | "input:worker_remove"
+            | "input:link_access"
+            | "input:link_revoke"
+            | "input:link_restore"
     ) {
         let pending = match action {
             "input:authorize" => crate::PendingInput::Authorize,
             "input:revoke" => crate::PendingInput::Revoke,
             "input:worker_add" => crate::PendingInput::AddDownloadBot,
+            "input:link_access" => crate::PendingInput::LinkAccess,
+            "input:link_revoke" => crate::PendingInput::LinkRevoke,
+            "input:link_restore" => crate::PendingInput::LinkRestore,
             _ => crate::PendingInput::RemoveDownloadBot,
         };
         state.pending.write().await.insert(user_id, pending);
@@ -840,6 +882,9 @@ async fn process_callback(
             "input:worker_add" => {
                 "请发送分流 BotFather token。令牌会存入管理员设置文件，不会回显或写入日志。"
             }
+            "input:link_access" => "请发送文件链接 token，查看访问摘要。",
+            "input:link_revoke" => "请发送文件链接 token，撤销后请求会返回 HTTP 410。",
+            "input:link_restore" => "请发送文件链接 token，恢复被撤销的链接。",
             _ => "请发送要删除的分流 Bot 数字 ID。",
         };
         answer_callback(
@@ -1138,7 +1183,7 @@ async fn admin_panel(state: &AppState) -> (String, serde_json::Value) {
         [nav_button("服务开关", "admin:menu:service"), nav_button("性能配置", "admin:menu:performance")],
         [nav_button("接收类型", "admin:menu:types"), nav_button("用户授权", "admin:menu:auth")],
         [nav_button("运行策略", "admin:menu:runtime"), nav_button("链接与配额", "admin:menu:security")],
-        [nav_button("分流 Bot", "admin:menu:bots")],
+        [nav_button("链接审计", "admin:menu:links"), nav_button("分流 Bot", "admin:menu:bots")],
         [nav_button("返回主菜单", "admin:nav:home"), nav_button("关闭", "admin:close")],
     ]});
     (text, markup)
@@ -1196,6 +1241,16 @@ async fn security_panel(state: &AppState) -> (String, serde_json::Value) {
         [nav_button("返回", "admin:menu:admin"), nav_button("关闭", "admin:close")],
     ]});
     (text, markup)
+}
+
+async fn link_panel(_state: &AppState) -> (String, serde_json::Value) {
+    let text = "<b>链接审计</b>\n\n按 token 查看最近访问时间、请求次数、状态码摘要和已计入的字节数。\n撤销后媒体接口返回 HTTP 410；恢复只解除撤销，已经过期的文件仍不可访问。访问摘要每 30 秒持久化一次。";
+    let markup = serde_json::json!({"inline_keyboard": [
+        [nav_button("查看访问记录", "admin:input:link_access")],
+        [nav_button("撤销链接", "admin:input:link_revoke"), nav_button("恢复链接", "admin:input:link_restore")],
+        [nav_button("返回", "admin:menu:admin"), nav_button("关闭", "admin:close")]
+    ]});
+    (text.to_owned(), markup)
 }
 
 async fn download_bots_panel(state: &AppState) -> (String, serde_json::Value) {
@@ -1744,6 +1799,8 @@ async fn process_message(
         expires_at: (settings.file_expiry_sec > 0).then(|| {
             unix_now().saturating_add(settings.file_expiry_sec.min(i64::MAX as u64) as i64)
         }),
+        revoked_at: None,
+        access: AccessSummary::default(),
     };
     reservation.commit(entry).await?;
     upload_permit.commit();
@@ -2015,6 +2072,49 @@ async fn bot_api_call<T: for<'de> Deserialize<'de>>(
 fn api_url(token: &str, method: &str) -> String {
     format!("https://api.telegram.org/bot{token}/{method}")
 }
+fn file_access_text(entry: &FileEntry) -> String {
+    let now = unix_now();
+    let status = if entry.revoked_at.is_some() {
+        "已撤销"
+    } else if entry.expires_at.is_some_and(|expires_at| expires_at <= now) {
+        "已过期"
+    } else {
+        "有效"
+    };
+    let last_access = entry
+        .access
+        .last_access_at
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "暂无".to_owned());
+    let last_status = entry
+        .access
+        .last_status
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "暂无".to_owned());
+    let status_counts = if entry.access.status_counts.is_empty() {
+        "暂无".to_owned()
+    } else {
+        entry
+            .access
+            .status_counts
+            .iter()
+            .map(|(code, count)| format!("{code}: {count}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!(
+        "<b>文件链接访问摘要</b>\n\nToken：<code>{}</code>\n文件：<code>{}</code>\n状态：{}\n最近访问：<code>{}</code>\n请求次数：<code>{}</code>\n计入字节：<code>{}</code>\n最近状态码：<code>{}</code>\n状态统计：<code>{}</code>",
+        escape_html(&entry.token),
+        escape_html(&entry.file_name),
+        status,
+        last_access,
+        entry.access.requests,
+        human_size(entry.access.bytes_served),
+        last_status,
+        escape_html(&status_counts),
+    )
+}
+
 fn escape_html(value: &str) -> String {
     value
         .replace('&', "&amp;")
@@ -2047,8 +2147,40 @@ fn human_size(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        file_keyboard, human_size, parse_duration, strip_action_prefix, supports_inline_playback,
+        file_access_text, file_keyboard, human_size, parse_duration, strip_action_prefix,
+        supports_inline_playback,
     };
+    use crate::store::{AccessSummary, FileEntry};
+
+    #[test]
+    fn formats_file_access_summary_without_leaking_markup() {
+        let entry = FileEntry {
+            token: "audit-token".to_owned(),
+            channel_message_id: 1,
+            file_name: "report <final>.mp4".to_owned(),
+            file_size: 10,
+            mime_type: "video/mp4".to_owned(),
+            file_unique_id: "unique".to_owned(),
+            owner_id: 1,
+            source_chat_id: 1,
+            source_message_id: 1,
+            file_id: "file-id".to_owned(),
+            expires_at: None,
+            revoked_at: Some(1),
+            access: AccessSummary {
+                last_access_at: Some(1_700_000_000),
+                last_status: Some(410),
+                requests: 2,
+                bytes_served: 1024,
+                status_counts: [(410, 1), (206, 1)].into_iter().collect(),
+            },
+        };
+        let rendered = file_access_text(&entry);
+        assert!(rendered.contains("状态：已撤销"));
+        assert!(rendered.contains("report &lt;final&gt;.mp4"));
+        assert!(rendered.contains("410: 1"));
+        assert!(rendered.contains("请求次数：<code>2</code>"));
+    }
 
     #[test]
     fn formats_human_sizes() {

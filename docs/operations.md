@@ -84,6 +84,12 @@ curl -sD - -o /dev/null -r 0-1023 "https://files.example.com/download/<令牌>"
 # 响应应包含 X-TGFS-Range、X-TGFS-Backend、X-TGFS-Chunk-Size；/metrics 不包含 token、文件名或用户 ID。
 ```
 
+## 链接撤销与访问记录
+
+管理员在私聊的「链接审计」面板输入文件 token，即可查看有效、已撤销或已过期状态，以及最近访问时间、请求次数、计入字节数和状态码摘要。撤销后 `/stream` 与 `/download` 返回 `410 Gone`；恢复只解除撤销，已过期文件仍不可访问。访问摘要在请求路径内存更新，每 30 秒写回索引，服务优雅退出时再执行一次最终刷新。旧索引缺少 `revoked_at` 与访问摘要字段时会按未撤销、空摘要兼容读取。
+
+访问字节数按响应请求的完整长度或单段 Range 长度累计，HEAD、错误和限流响应计入请求次数与状态码但不计字节。摘要只保存文件级聚合值，不记录访问者 token、IP 或完整 URL；备份 `files.json` 时应与其他运行时数据一起保护。
+
 ## 临时链接、配额与自动清理
 
 启用 `LINK_SIGNING_SECRET` 后，机器人发送的链接会附加 `expires` 与 `sig` 参数；签名使用 HMAC-SHA256，默认 24 小时有效。设置 `LINK_SIGNING_BIND_USER=true` 时还会附加 `uid`，服务端会校验链接与用户绑定。迁移期间可保持 `ALLOW_LEGACY_LINKS=true`，确认新链接正常后再关闭旧链接。

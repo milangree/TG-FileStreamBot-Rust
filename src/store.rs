@@ -1,9 +1,12 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
@@ -33,6 +36,33 @@ pub struct FileEntry {
     /// Unix 时间戳（秒）；缺失或为 null 表示永久保留。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<i64>,
+    /// Unix 时间戳（秒）；设置后所有媒体链接返回 410。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<i64>,
+    /// 低基数的文件级访问摘要；旧索引缺失时使用空摘要。
+    #[serde(default)]
+    pub access: AccessSummary,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AccessSummary {
+    pub last_access_at: Option<i64>,
+    pub last_status: Option<u16>,
+    pub requests: u64,
+    pub bytes_served: u64,
+    pub status_counts: BTreeMap<u16, u64>,
+}
+
+impl AccessSummary {
+    fn record(&mut self, status: u16, bytes: u64, now: i64) {
+        self.last_access_at = Some(now);
+        self.last_status = Some(status);
+        self.requests = self.requests.saturating_add(1);
+        self.bytes_served = self.bytes_served.saturating_add(bytes);
+        let count = self.status_counts.entry(status).or_default();
+        *count = count.saturating_add(1);
+    }
 }
 
 struct TokenReservationState {
@@ -58,6 +88,9 @@ pub struct FileIndex {
     data: Arc<RwLock<IndexData>>,
     // Serialize snapshots so a slower fs write cannot overwrite a newer one.
     persist: Arc<Mutex<()>>,
+    // Access counters are updated in memory on the request path and flushed periodically.
+    access_revision: Arc<AtomicU64>,
+    persisted_access_revision: Arc<AtomicU64>,
 }
 
 impl FileIndex {
@@ -92,15 +125,98 @@ impl FileIndex {
                 next_reservation_id: 0,
             })),
             persist: Arc::new(Mutex::new(())),
+            access_revision: Arc::new(AtomicU64::new(0)),
+            persisted_access_revision: Arc::new(AtomicU64::new(0)),
         })
     }
 
+    /// Return an active, non-expired and non-revoked entry for user-facing lookups.
     pub async fn get(&self, token: &str) -> Option<FileEntry> {
         let data = self.data.read().await;
         data.entries
             .get(token)
-            .filter(|entry| !is_expired(entry.expires_at, unix_now()))
+            .filter(|entry| !is_expired(entry.expires_at, unix_now()) && entry.revoked_at.is_none())
             .cloned()
+    }
+
+    /// Return an entry including expired or revoked state for administration and auditing.
+    pub async fn lookup(&self, token: &str) -> Option<FileEntry> {
+        let data = self.data.read().await;
+        data.entries.get(token).cloned()
+    }
+
+    /// Mark a link revoked or restore it, preserving all other entry metadata.
+    pub async fn set_revoked(
+        &self,
+        token: &str,
+        revoked: bool,
+        now: i64,
+    ) -> Result<Option<FileEntry>> {
+        let _persist = self.persist.lock().await;
+        let previous_revoked_at;
+        let updated;
+        {
+            let mut data = self.data.write().await;
+            let Some(entry) = data.entries.get_mut(token) else {
+                return Ok(None);
+            };
+            previous_revoked_at = entry.revoked_at;
+            let next_revoked_at = if revoked {
+                entry.revoked_at.or(Some(now))
+            } else {
+                None
+            };
+            if entry.revoked_at == next_revoked_at {
+                return Ok(Some(entry.clone()));
+            }
+            entry.revoked_at = next_revoked_at;
+            updated = entry.clone();
+        }
+        let bytes = {
+            let data = self.data.read().await;
+            serde_json::to_vec_pretty(&data.entries)?
+        };
+        if let Err(error) = self.write_bytes(bytes).await {
+            let mut data = self.data.write().await;
+            if let Some(entry) = data.entries.get_mut(token) {
+                entry.revoked_at = previous_revoked_at;
+            }
+            return Err(error);
+        }
+        Ok(Some(updated))
+    }
+
+    /// Record a response summary in memory. A periodic task persists these counters.
+    pub async fn record_access(&self, token: &str, status: u16, bytes: u64, now: i64) -> bool {
+        let mut data = self.data.write().await;
+        let Some(entry) = data.entries.get_mut(token) else {
+            return false;
+        };
+        entry.access.record(status, bytes, now);
+        self.access_revision.fetch_add(1, Ordering::AcqRel);
+        true
+    }
+
+    /// Persist access summaries without blocking the HTTP response path.
+    pub async fn flush_access(&self) -> Result<bool> {
+        let _persist = self.persist.lock().await;
+        let (entries, revision) = {
+            let data = self.data.read().await;
+            (
+                data.entries.clone(),
+                self.access_revision.load(Ordering::Acquire),
+            )
+        };
+        if revision == self.persisted_access_revision.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let bytes = serde_json::to_vec_pretty(&entries)?;
+        self.write_bytes(bytes).await?;
+        if self.access_revision.load(Ordering::Acquire) == revision {
+            self.persisted_access_revision
+                .store(revision, Ordering::Release);
+        }
+        Ok(true)
     }
 
     /// Reserve a token while an external archive operation is in flight.
@@ -226,7 +342,7 @@ impl FileIndex {
             .into_iter()
             .flatten()
             .filter_map(|token| data.entries.get(token))
-            .filter(|entry| !is_expired(entry.expires_at, now))
+            .filter(|entry| !is_expired(entry.expires_at, now) && entry.revoked_at.is_none())
             .min_by(|a, b| token_rank(&a.token).cmp(&token_rank(&b.token)))
             .cloned()
     }
@@ -250,7 +366,7 @@ impl FileIndex {
             .into_iter()
             .flatten()
             .filter_map(|token| data.entries.get(token))
-            .filter(|entry| !is_expired(entry.expires_at, unix_now()))
+            .filter(|entry| !is_expired(entry.expires_at, unix_now()) && entry.revoked_at.is_none())
             .cloned()
             .collect();
         matched.sort_by(|a, b| token_rank(&a.token).cmp(&token_rank(&b.token)));
@@ -516,6 +632,8 @@ mod tests {
             source_message_id: 1,
             file_id: "file-id".to_owned(),
             expires_at: None,
+            revoked_at: None,
+            access: super::AccessSummary::default(),
         }
     }
 
@@ -589,6 +707,57 @@ mod tests {
         // Existing JSON entries without expires_at remain permanent.
         let reopened = FileIndex::open(&path).await.unwrap();
         assert_eq!(reopened.get("permanent").await.unwrap().expires_at, None);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn revoke_restore_and_access_summary_survive_reopen() {
+        let path = temp_path();
+        let index = FileIndex::open(&path).await.unwrap();
+        index
+            .insert(entry("audit-token", "audit-file"))
+            .await
+            .unwrap();
+
+        let now = super::unix_now();
+        assert!(
+            index
+                .set_revoked("audit-token", true, now)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(index.get("audit-token").await.is_none());
+        assert!(
+            index
+                .lookup("audit-token")
+                .await
+                .unwrap()
+                .revoked_at
+                .is_some()
+        );
+
+        assert!(index.record_access("audit-token", 410, 0, now).await);
+        assert!(index.record_access("audit-token", 206, 128, now + 1).await);
+        assert!(index.flush_access().await.unwrap());
+        let summary = index.lookup("audit-token").await.unwrap().access;
+        assert_eq!(summary.requests, 2);
+        assert_eq!(summary.bytes_served, 128);
+        assert_eq!(summary.last_status, Some(206));
+        assert_eq!(summary.status_counts.get(&410), Some(&1));
+        assert_eq!(summary.status_counts.get(&206), Some(&1));
+
+        let restored = index
+            .set_revoked("audit-token", false, now + 2)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored.revoked_at, None);
+        assert!(index.get("audit-token").await.is_some());
+        let reopened = FileIndex::open(&path).await.unwrap();
+        let restored = reopened.lookup("audit-token").await.unwrap();
+        assert_eq!(restored.access.requests, 2);
+        assert_eq!(restored.revoked_at, None);
         let _ = std::fs::remove_file(path);
     }
 
