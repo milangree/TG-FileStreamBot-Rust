@@ -19,17 +19,125 @@ use grammers_client::{media::Media, message::Message};
 use grammers_session::types::{PeerId, PeerRef};
 use serde::Deserialize;
 use std::{
+    collections::HashMap,
     io,
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 use tracing::{error, info, warn};
 
-struct StreamPermit(Arc<AtomicUsize>);
+const STREAM_QUEUE_WAIT: Duration = Duration::from_secs(8);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamPermitError {
+    /// 同一文件的并发连接已达到公平份额。
+    PerToken,
+    /// 全局流并发已满，排队等待超时。
+    Global,
+}
+
+/// 全局流并发与单文件公平份额。
+///
+/// 单个文件（包括被下载器拆成多条 Range 的请求）最多占用约三分之二并发，
+/// 且始终为其他资源保留至少一个并发位，避免一个资源把全部许可占满后其他资源只能得到 503。
+pub struct StreamTracker {
+    active: AtomicUsize,
+    per_token: Mutex<HashMap<String, usize>>,
+}
+
+impl StreamTracker {
+    pub fn new() -> Self {
+        Self {
+            active: AtomicUsize::new(0),
+            per_token: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn active(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+
+    fn release_token(&self, token: &str) {
+        let mut counts = self
+            .per_token
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let remove = match counts.get_mut(token) {
+            Some(count) => {
+                *count = count.saturating_sub(1);
+                *count == 0
+            }
+            None => false,
+        };
+        if remove {
+            counts.remove(token);
+        }
+    }
+
+    fn try_acquire(
+        self: &Arc<Self>,
+        token: &str,
+        global_limit: usize,
+        per_token_limit: usize,
+    ) -> Result<StreamPermit, StreamPermitError> {
+        let global_limit = global_limit.max(1);
+        let per_token_limit = per_token_limit.max(1).min(global_limit);
+        {
+            let mut counts = self
+                .per_token
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let current = counts.get(token).copied().unwrap_or(0);
+            if current >= per_token_limit {
+                return Err(StreamPermitError::PerToken);
+            }
+            counts.insert(token.to_owned(), current + 1);
+        }
+        let mut current = self.active.load(Ordering::Acquire);
+        loop {
+            if current >= global_limit {
+                self.release_token(token);
+                return Err(StreamPermitError::Global);
+            }
+            match self.active.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Ok(StreamPermit {
+                        tracker: Arc::clone(self),
+                        token: token.to_owned(),
+                    });
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Default for StreamTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+struct StreamPermit {
+    tracker: Arc<StreamTracker>,
+    token: String,
+}
+
+impl Drop for StreamPermit {
+    fn drop(&mut self) {
+        self.tracker.active.fetch_sub(1, Ordering::AcqRel);
+        self.tracker.release_token(&self.token);
+    }
+}
 
 struct StreamPermits {
     _global: StreamPermit,
@@ -98,12 +206,6 @@ impl Drop for TransferMetrics {
         );
         self.metrics
             .record_transfer(self.backend, self.bytes, elapsed);
-    }
-}
-
-impl Drop for StreamPermit {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -337,7 +439,7 @@ fn player_document(
 async fn metrics_get(State(state): State<AppState>) -> Response<Body> {
     state.metrics.record_endpoint(Endpoint::Metrics);
     let text = state.metrics.render(
-        state.stream_active.load(Ordering::Acquire) as u64,
+        state.stream_active.active() as u64,
         state.download_bots.len().await,
     );
     let mut response = Response::new(Body::from(text));
@@ -638,22 +740,45 @@ async fn serve(
             .await;
         }
     };
-    let global_permit =
-        match acquire_stream_permit(&state.stream_active, settings.stream_concurrency) {
-            Some(permit) => permit,
-            None => {
-                drop(user_permit);
-                state.metrics.record_error(ErrorKind::Busy);
-                return finish_entry_response(
-                    &state.index,
-                    &token,
-                    empty(StatusCode::SERVICE_UNAVAILABLE),
-                    0,
-                    &state.metrics,
-                )
-                .await;
-            }
-        };
+    let per_token_limit = (settings.stream_concurrency * 2 / 3)
+        .max(2)
+        .min(settings.stream_concurrency.saturating_sub(1).max(1));
+    let global_permit = match acquire_stream_permit(
+        &state.stream_active,
+        &entry.token,
+        settings.stream_concurrency,
+        per_token_limit,
+    )
+    .await
+    {
+        Ok(permit) => permit,
+        Err(StreamPermitError::PerToken) => {
+            drop(user_permit);
+            warn!(token = %entry.token, limit = per_token_limit, "同一文件的并发连接已达公平份额");
+            state.metrics.record_error(ErrorKind::Busy);
+            return finish_entry_response(
+                &state.index,
+                &token,
+                busy_response(StatusCode::TOO_MANY_REQUESTS),
+                0,
+                &state.metrics,
+            )
+            .await;
+        }
+        Err(StreamPermitError::Global) => {
+            drop(user_permit);
+            warn!(token = %entry.token, limit = settings.stream_concurrency, "全局流并发排队超时");
+            state.metrics.record_error(ErrorKind::Busy);
+            return finish_entry_response(
+                &state.index,
+                &token,
+                busy_response(StatusCode::SERVICE_UNAVAILABLE),
+                0,
+                &state.metrics,
+            )
+            .await;
+        }
+    };
     let permits = StreamPermits {
         _global: global_permit,
         _user: user_permit,
@@ -1135,23 +1260,25 @@ fn shared_http_client() -> anyhow::Result<&'static reqwest::Client> {
         .map_err(|error| anyhow::anyhow!("初始化 HTTP 客户端失败：{error}"))
 }
 
-fn acquire_stream_permit(
-    active: &Arc<AtomicUsize>,
-    configured_limit: usize,
-) -> Option<StreamPermit> {
-    let limit = configured_limit.max(1);
+async fn acquire_stream_permit(
+    tracker: &Arc<StreamTracker>,
+    token: &str,
+    global_limit: usize,
+    per_token_limit: usize,
+) -> Result<StreamPermit, StreamPermitError> {
+    let deadline = Instant::now() + STREAM_QUEUE_WAIT;
     loop {
-        let current = active.load(Ordering::Acquire);
-        if current >= limit {
-            return None;
+        match tracker.try_acquire(token, global_limit, per_token_limit) {
+            Ok(permit) => return Ok(permit),
+            // 同一文件的并发请求不排队，避免下载器用大量连接拖住整个队列。
+            Err(StreamPermitError::PerToken) => return Err(StreamPermitError::PerToken),
+            Err(StreamPermitError::Global) => {
+                if Instant::now() >= deadline {
+                    return Err(StreamPermitError::Global);
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
         }
-        if active
-            .compare_exchange_weak(current, current + 1, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            return Some(StreamPermit(Arc::clone(active)));
-        }
-        std::hint::spin_loop();
     }
 }
 
@@ -1253,6 +1380,14 @@ fn empty(status: StatusCode) -> Response<Body> {
     response
 }
 
+fn busy_response(status: StatusCode) -> Response<Body> {
+    let mut response = empty(status);
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
+    response
+}
+
 async fn notify_owner(state: &AppState, entry: &FileEntry, reason: &str) {
     if entry.owner_id == 0 {
         return;
@@ -1289,11 +1424,12 @@ async fn notify_owner(state: &AppState, entry: &FileEntry, reason: &str) {
 #[cfg(test)]
 mod tests {
     use super::{
-        StreamQuery, content_disposition, discard_prefix, html_escape, link_error_status,
-        parse_range, player_document, stream_query_string,
+        StreamPermitError, StreamQuery, StreamTracker, content_disposition, discard_prefix,
+        html_escape, link_error_status, parse_range, player_document, stream_query_string,
     };
     use crate::auth::{LinkError, LinkSigner, LinkVerification};
     use axum::http::{HeaderValue, StatusCode};
+    use std::sync::Arc;
 
     #[test]
     fn range_resume_discards_prefix_across_short_upstream_chunks() {
@@ -1428,6 +1564,41 @@ mod tests {
         );
         assert!(parse_range(Some(&HeaderValue::from_static("bytes=0-1,4-5")), 10).is_err());
         assert!(parse_range(Some(&HeaderValue::from_static("bytes=10-")), 10).is_err());
+    }
+
+    #[test]
+    fn stream_tracker_keeps_one_file_from_starving_others() {
+        let tracker = Arc::new(StreamTracker::new());
+        let mut first_file = Vec::new();
+        for _ in 0..6 {
+            first_file.push(tracker.try_acquire("a", 12, 6).unwrap());
+        }
+        assert_eq!(tracker.active(), 6);
+        assert!(matches!(
+            tracker.try_acquire("a", 12, 6),
+            Err(StreamPermitError::PerToken)
+        ));
+
+        // 另一个资源仍能拿到许可，不会被同一文件的 6 条连接拖死。
+        let other = tracker.try_acquire("b", 12, 6).unwrap();
+        assert_eq!(tracker.active(), 7);
+
+        drop(first_file);
+        assert_eq!(tracker.active(), 1);
+        drop(other);
+        assert_eq!(tracker.active(), 0);
+    }
+
+    #[test]
+    fn stream_tracker_enforces_global_limit_after_wait() {
+        let tracker = Arc::new(StreamTracker::new());
+        let _first = tracker.try_acquire("a", 2, 1).unwrap();
+        let _second = tracker.try_acquire("b", 2, 1).unwrap();
+        assert!(matches!(
+            tracker.try_acquire("c", 2, 1),
+            Err(StreamPermitError::Global)
+        ));
+        assert_eq!(tracker.active(), 2);
     }
 
     #[test]

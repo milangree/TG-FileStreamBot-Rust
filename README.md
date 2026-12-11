@@ -72,7 +72,7 @@ HTTP 服务监听 `HOST:PORT`。机器人回复中使用 `PUBLIC_URL` 作为公�
 | `ADMIN_SETTINGS_FILE` | 否 | `data/admin-settings.json` | 管理面板设置持久化文件 |
 | `AUTH_SETTINGS_FILE` | 否 | `data/auth.json` | 用户授权数据持久化文件 |
 | `ALLOWED_USERS` | 否 | 空 | 以逗号分隔的 Telegram 用户 ID；首次启动用于初始化授权数据，之后请通过机器人命令动态管理 |
-| `STREAM_CONCURRENCY` | 否 | `4` | 同时进行的最大流响应数 |
+| `STREAM_CONCURRENCY` | 否 | `4` | 同时进行的最大流响应数；单个文件最多占用约三分之二并发，至少为其他资源保留一个并发位，避免一个资源占满后其他资源无法播放或下载 |
 | `STREAM_TIMEOUT_SEC` | 否 | `30` | Telegram 每次读取的超时时间 |
 | `STREAM_MAX_RETRIES` | 否 | `3` | Telegram 媒体读取失败后的连续重试次数 |
 | `STREAM_CHUNK_SIZE_BYTES` | 否 | `524288` | Grammers 分片大小；必须为 4096 的整数倍，范围 4096–524288；仅在 `ADMIN_SETTINGS_FILE` 首次创建时作为初始值 |

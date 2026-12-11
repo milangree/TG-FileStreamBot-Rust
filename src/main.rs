@@ -18,7 +18,7 @@ use grammers_mtsender::SenderPool;
 use grammers_session::storages::SqliteSession;
 use std::{
     collections::HashMap,
-    sync::{Arc, atomic::AtomicUsize},
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use store::FileIndex;
@@ -57,7 +57,7 @@ pub struct AppState {
     pub auth: AuthControl,
     pub download_bots: DownloadBotPool,
     pub metrics: Arc<metrics::Metrics>,
-    pub stream_active: Arc<AtomicUsize>,
+    pub stream_active: Arc<streaming::StreamTracker>,
     pub pending: Arc<RwLock<HashMap<i64, PendingInput>>>,
 }
 
@@ -343,7 +343,7 @@ async fn main() -> Result<()> {
     });
     let state = AppState {
         metrics,
-        stream_active: Arc::new(AtomicUsize::new(0)),
+        stream_active: Arc::new(streaming::StreamTracker::new()),
         config: config.clone(),
         client: client.clone(),
         index,

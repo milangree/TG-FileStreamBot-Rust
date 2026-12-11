@@ -15,7 +15,7 @@
 | 链接 404 | 令牌不在索引中：索引被清空或换了目录 | 确认 `INDEX_FILE` 指向持久路径；归档消息仍可手动查找 |
 | 播放卡顿后中断 | 反向代理缓冲或超时 | Nginx 关闭 `proxy_buffering`，放宽 `proxy_read_timeout` |
 | 返回 416 | 请求范围超出文件大小 | 客户端问题；用 `curl -r 0-1023` 复测 |
-| 返回 503 | 管理员暂停服务，或并发已满 | 打开 `/admin` 恢复或调高并发；检查 `STREAM_CONCURRENCY` |
+| 返回 503 或 429 | 管理员暂停服务、全局并发已满，或同一文件的并发连接超过公平份额 | 打开 `/admin` 恢复；返回 429 时减少下载器连接数或稍后重试；返回 503 时检查 `STREAM_CONCURRENCY` |
 | 容器日志报 SQLite 只读 | 绑定目录属主不是 `10001` | `sudo chown -R 10001:10001 ./data` |
 | `docker compose pull` denied | 云包为私有 | 打开[云包页面](https://github.com/users/milangree/packages/container/tg-filestreambot-rust)改为 Public，或 `docker login ghcr.io` |
 | 子 Bot 显示“等待归档频道上下文” | 子 Bot 会话尚未拿到该频道的 `access_hash`，或未加入归档频道 | 将每个子 Bot 加入 `LOG_CHANNEL` 并授予读取权限；等待下一条归档消息让过滤更新流预热。若已看到“媒体工作器已就绪”，它即可承接已有索引的频道消息 |
